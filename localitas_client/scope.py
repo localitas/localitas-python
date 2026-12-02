@@ -218,7 +218,9 @@ def require_scope(authorization: str, required: str) -> dict:
     or a WSGI wrapper, passing ``request.headers.get("authorization")``.
     """
     claims = identity_from_auth_header(authorization)
-    if not claims.get("user_id") and not claims.get("email"):
+    # "sys" is the system caller: the node itself (core's own work, Homebase,
+    # the CLI, this Mac's apps holding the node's token), no person.
+    if not claims.get("sys") and not claims.get("user_id") and not claims.get("email"):
         raise PermissionError("authorization required")
     if not has_scope(claims.get("permission", ""), required):
         raise PermissionError("insufficient permission")

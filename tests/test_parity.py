@@ -115,6 +115,18 @@ class TestScope(unittest.TestCase):
         with self.assertRaises(PermissionError):
             scope.require_scope("", scope.SCOPE_READ)
 
+    def test_require_scope_admits_the_system_caller(self):
+        # Core forwards the node's own work (Homebase, the CLI, this Mac's
+        # apps holding the node's token) as a signed token with "sys":
+        # admin, no person. A forged one is refused like any other.
+        token = sign_test_token(SEED, {"sys": True, "permission": "admin"})
+        claims = scope.require_scope(f"Bearer {token}", scope.SCOPE_ADMIN)
+        self.assertTrue(claims.get("sys"))
+        self.assertFalse(claims.get("user_id"))
+        forged = sign_test_token(bytes(32), {"sys": True, "permission": "admin"})
+        with self.assertRaises(PermissionError):
+            scope.require_scope(f"Bearer {forged}", scope.SCOPE_READ)
+
 
 class TestCrypto(unittest.TestCase):
     def test_roundtrip(self):
