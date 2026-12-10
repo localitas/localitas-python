@@ -151,8 +151,9 @@ def parse_bearer_token(token: str, now: float = None) -> dict:
     verified with LOCALITAS_IDENTITY_PUBLIC_KEY or the key core serves) and
     return its claims: ``user_id``, ``email``, ``name``, ``permission``,
     ``iat``, ``exp``. Raises ValueError for an unsigned, tampered or wrong-key
-    token, and one expired (beyond two minutes of clock skew) or issued in
-    the future. Tokens not signed with an Ed25519 key (the old HMAC tokens)
+    token, and one expired (beyond two minutes of clock skew). A token that
+    looks issued in the future is taken: the app's clock may be behind
+    core's. Tokens not signed with an Ed25519 key (the old HMAC tokens)
     and tokens without an expiry are always refused."""
     payload, sep, sig = token.partition(".")
     if not sep or not payload or not sig:
@@ -182,10 +183,11 @@ def parse_bearer_token(token: str, now: float = None) -> dict:
     if not exp:
         raise ValueError(_REFUSED)
     current = time.time() if now is None else now
+    # When a token was issued is no reason to refuse it: an app's clock can
+    # be behind core's (a container's stops while its Mac sleeps), and the
+    # token is core's all the same. Only its expiry ends it.
     if current > exp + _CLOCK_SKEW:
         raise ValueError("identity token expired")
-    if int(claims.get("iat") or 0) > current + _CLOCK_SKEW:
-        raise ValueError("identity token issued in the future")
     return claims
 
 
