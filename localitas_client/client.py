@@ -283,7 +283,7 @@ class LocalitasClient:
         """Register the app listening on port with core, so core proxies to it
         and runs its jobs. The app tells core only where it is (this host,
         port); core reads the rest from its health.json,
-        cron.json and public-paths.json. Returns at once and, in a
+        cron.json, events.json and public-paths.json. Returns at once and, in a
         background thread, waits until core is ready (wait_ready) and
         registers the app once, since core reads the app while registering
         it: call it before serving. A registration core answers 503 (not
