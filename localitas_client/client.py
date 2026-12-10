@@ -473,10 +473,20 @@ class LocalitasClient:
 
     # ── Notifications ──────────────────────────────────────────
 
-    def create_notification(self, title: str, message: str = "", app: str = "", level: str = "") -> None:
-        self._do("POST", "/api/notifications", {
-            "app": app, "level": level, "title": title, "message": message,
-        })
+    def create_notification(self, title: str, message: str = "", app: str = "", level: str = "",
+                            to_user_id: str = "", to_admins: bool = False) -> None:
+        """Create a notification in the caller's inbox, or in the inbox named.
+
+        A person's token may name nobody: it goes to their own inbox. The
+        node's own token has no inbox and must name one: to_user_id, or
+        to_admins for everyone who is an admin.
+        """
+        body = {"app": app, "level": level, "title": title, "message": message}
+        if to_user_id:
+            body["to"] = {"user_id": to_user_id}
+        elif to_admins:
+            body["to"] = {"admins": True}
+        self._do("POST", "/api/notifications", body)
 
     # ── Cache ──────────────────────────────────────────────────
 
