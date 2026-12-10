@@ -110,12 +110,18 @@ class TestIdentityTokens(IdentityTestCase):
         claims = scope.parse_bearer_token(GOLDEN_TOKEN, now=T0)
         self.assertEqual((claims["user_id"], claims["permission"], claims["exp"]), ("u1", "write", T0 + 300))
 
-    def test_rejects_expired_and_future_tokens(self):
+    def test_rejects_expired_tokens(self):
         scope.parse_bearer_token(GOLDEN_TOKEN, now=T0 + 300 + 119)
         with self.assertRaisesRegex(ValueError, "expired"):
             scope.parse_bearer_token(GOLDEN_TOKEN, now=T0 + 300 + 121)
-        with self.assertRaisesRegex(ValueError, "future"):
-            scope.parse_bearer_token(GOLDEN_TOKEN, now=T0 - 121)
+
+    def test_an_app_whose_clock_is_behind_takes_cores_token(self):
+        # A container's clock stops while its Mac sleeps and is behind for a
+        # while after it wakes: a token core just minted then looks issued
+        # in the future. It is core's all the same; only expiry ends it.
+        for behind in (121, 15 * 60, 9 * 3600):
+            claims = scope.parse_bearer_token(GOLDEN_TOKEN, now=T0 - behind)
+            self.assertEqual(claims["user_id"], "u1")
 
     def test_rejects_another_clusters_key(self):
         with self.assertRaises(ValueError):
