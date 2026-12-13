@@ -2,15 +2,30 @@
 completion it posts, so core restricts the completion to that try; the
 run-ID-only form posts none."""
 
+import base64
+import json
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.request import Request, urlopen
 
-from localitas_client import AUTOMATION_RUN_ID_HEADER, LocalitasClient
+from localitas_client import AUTOMATION_RUN_ID_HEADER, LocalitasClient, scope
+from localitas_client import _ed25519
 from tests.local_core import LocalCore
 
 COMPLETE = "POST /apps/automation/api/runs/r1/complete"
+
+
+def _b64(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def _sign(seed, claims):
+    """Sign claims as core does, with the Ed25519 key of seed."""
+    claims = dict(claims, kid=scope.ed25519_key_id(_ed25519.public_key(seed)))
+    payload = _b64(json.dumps(claims).encode())
+    return payload + "." + _b64(_ed25519.sign(seed, payload.encode()))
 
 
 class TestRunAsync(unittest.TestCase):
@@ -48,6 +63,24 @@ class TestRunAsync(unittest.TestCase):
         body = self.completion()
         self.assertEqual(body["idempotency_key"], "r1/fetch/2")
         self.assertEqual((body["status"], body["result"]["synced"]), ("completed", 3))
+
+    def test_completes_with_the_jobs_own_token(self):
+        """A job's completion is made with the token core sent the job, minted
+        for its try and lasting as long as the try (a job of days included);
+        a call with any other token is completed with the app's own."""
+        seed = bytes([7]) * 32
+        scope.set_identity_public_keys(_b64(_ed25519.public_key(seed)))
+        self.addCleanup(scope.reset_identity_public_keys)
+        now = int(time.time())
+        job = _sign(seed, {"sys": True, "permission": "admin", "run": "r1", "try": "r1/import/1", "iat": now, "exp": now + 3600})
+        person = _sign(seed, {"user_id": "u1", "email": "a@b.c", "permission": "write", "iat": now, "exp": now + 300})
+        for sent, completes_with in ((job, job), (person, "lt_app"), ("", "lt_app")):
+            headers = {AUTOMATION_RUN_ID_HEADER: "r1", "Idempotency-Key": "r1/import/1"}
+            if sent:
+                headers["Authorization"] = "Bearer " + sent
+            self.assertTrue(self.automation.run_async(headers, lambda: None))
+            call = self.core.next_call()
+            self.assertEqual(call.headers.get("authorization"), "Bearer " + completes_with)
 
     def test_reads_a_plain_dict_case_insensitively(self):
         headers = {"localitas-automation-run-id": "r1", "idempotency-key": "r1/report/1"}
