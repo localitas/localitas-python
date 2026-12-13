@@ -146,6 +146,40 @@ class TestIdentityTokens(IdentityTestCase):
             self.assertRefused(LEGACY_GOLDEN_TOKEN, T0)
 
 
+THIS_APP = "app_0123456789abcdef0123456789abcdef"
+OTHER_APP = "app_fedcba9876543210fedcba9876543210"
+
+
+class TestAddressedToThisApp(IdentityTestCase):
+    """Core addresses each identity it hands an app to that app's ID
+    (LOCALITAS_APP_ID): an app takes only those, so another app cannot pass
+    it one it was handed, as core's word or as the person's."""
+
+    def header(self, **claims):
+        import time
+        now = int(time.time())
+        return "Bearer " + sign_ed25519(SEED, dict(claims, iat=now, exp=now + 300))
+
+    def test_takes_only_tokens_addressed_to_it(self):
+        with environment(LOCALITAS_APP_ID=THIS_APP):
+            for claims, taken in (
+                ({"sys": True, "aud": "app:" + THIS_APP}, True),
+                ({"sys": True, "aud": "app:" + OTHER_APP}, False),
+                ({"sys": True, "aud": "ext-app"}, False),
+                ({"user_id": "u1", "permission": "read", "aud": "app:" + THIS_APP}, True),
+                ({"user_id": "u1", "permission": "read", "aud": "app:" + OTHER_APP}, False),
+            ):
+                got = scope.identity_from_auth_header(self.header(**claims))
+                self.assertEqual(bool(got), taken, claims)
+                if not taken:
+                    with self.assertRaises(PermissionError):
+                        scope.require_scope(self.header(**claims), scope.SCOPE_READ)
+
+    def test_an_app_that_does_not_know_its_id_takes_any(self):
+        with environment(LOCALITAS_APP_ID=""):
+            self.assertTrue(scope.identity_from_auth_header(self.header(sys=True, aud="app:" + OTHER_APP)))
+
+
 class _Core(BaseHTTPRequestHandler):
     """Stands in for core: serves the identity public key and refreshes."""
     seen = []
