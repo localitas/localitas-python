@@ -12,6 +12,8 @@ from typing import TYPE_CHECKING, Any, Optional
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
 
+from .scope import parse_bearer_token, token_from_auth_header
+
 if TYPE_CHECKING:
     from .automation import CreateAutomationRequest
     from .dbapi import Connection
@@ -1419,6 +1421,29 @@ class AutomationClient:
             payload["idempotency_key"] = idempotency_key
         return self._client._do("POST", f"/apps/automation/api/runs/{_esc(run_id)}/complete", payload)
 
+    def _job_automation(self, source) -> "AutomationClient":
+        """This client acting with the token core sent with the call (a
+        request, or its headers) when it is a job's token, minted for the try
+        the call is: it lasts as long as that try, a job of days included,
+        and completes it. Any other call is completed with the app's own
+        token."""
+        if isinstance(source, str) or not source:
+            return self
+        try:
+            headers = source.headers
+        except AttributeError:
+            headers = source
+        token = token_from_auth_header(_header(headers, "Authorization"))
+        if not token:
+            return self
+        try:
+            claims = parse_bearer_token(token)
+        except ValueError:
+            return self
+        if not claims.get("try"):
+            return self
+        return self._client.with_token(token).automation()
+
     def run_async(self, run_id_or_request, work) -> bool:
         """Run ``work`` in a background thread and publish its result back to the
         automation run when done. ``work`` is a zero-arg callable returning any
@@ -1435,6 +1460,7 @@ class AutomationClient:
         run_id, key = _run_and_key(run_id_or_request)
         if not run_id:
             return False
+        completer = self._job_automation(run_id_or_request)
 
         import threading
 
@@ -1444,7 +1470,7 @@ class AutomationClient:
                 result = work()
             except Exception as exc:  # noqa: BLE001 - report failure to the run
                 status, error = "failed", str(exc)
-            self.publish_result(run_id, status, result, error, idempotency_key=key)
+            completer.publish_result(run_id, status, result, error, idempotency_key=key)
 
         threading.Thread(target=_run, daemon=True).start()
         return True
