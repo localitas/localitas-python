@@ -199,16 +199,26 @@ def token_from_auth_header(authorization: str) -> str:
     return authorization[len("Bearer "):]
 
 
+APP_ID_VAR = "LOCALITAS_APP_ID"
+
+
 def identity_from_auth_header(authorization: str) -> dict:
     """Parse the caller's identity claims from an Authorization header, or an
-    empty dict if absent/invalid."""
+    empty dict if absent/invalid. Core addresses each identity it hands an
+    app to that app's ID (LOCALITAS_APP_ID, set for an app core started): an
+    app that knows its ID takes no token addressed to another, so no app can
+    pass on one it was handed as core's word or as the person's."""
     token = token_from_auth_header(authorization)
     if not token:
         return {}
     try:
-        return parse_bearer_token(token)
+        claims = parse_bearer_token(token)
     except Exception:
         return {}
+    app_id = os.environ.get(APP_ID_VAR, "")
+    if app_id and claims.get("aud") != "app:" + app_id:
+        return {}
+    return claims
 
 
 def require_scope(authorization: str, required: str) -> dict:
