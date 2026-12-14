@@ -221,6 +221,16 @@ def identity_from_auth_header(authorization: str) -> dict:
     return claims
 
 
+def caller_app(claims: dict) -> str:
+    """The internal ID of the app whose call this is: another installed app,
+    calling this one through core at the level its roles give it (the
+    claims' permission), with no person and not as core. Empty for a
+    person's request and for core's own."""
+    if claims.get("sys") or claims.get("user_id"):
+        return ""
+    return claims.get("app", "")
+
+
 def require_scope(authorization: str, required: str) -> dict:
     """Enforce a minimum scope for a request's Authorization header. Returns the
     caller's identity claims on success. Raises PermissionError if the token is
@@ -232,7 +242,9 @@ def require_scope(authorization: str, required: str) -> dict:
     claims = identity_from_auth_header(authorization)
     # "sys" is the system caller: the node itself (core's own work, Homebase,
     # the CLI, this Mac's apps holding the node's token), no person.
-    if not claims.get("sys") and not claims.get("user_id") and not claims.get("email"):
+    # "app" with no person is another app, calling this one through core at
+    # the level its roles give it here (caller_app).
+    if not claims.get("sys") and not claims.get("user_id") and not claims.get("email") and not claims.get("app"):
         raise PermissionError("authorization required")
     if not has_scope(claims.get("permission", ""), required):
         raise PermissionError("insufficient permission")

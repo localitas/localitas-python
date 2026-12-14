@@ -180,6 +180,28 @@ class TestAddressedToThisApp(IdentityTestCase):
             self.assertTrue(scope.identity_from_auth_header(self.header(sys=True, aud="app:" + OTHER_APP)))
 
 
+class TestAnotherAppCalls(IdentityTestCase):
+    """Another app's job calls this app through core, which tells this app
+    which app calls and at what level its roles let it: no person, and not
+    core."""
+
+    def header(self, **claims):
+        import time
+        now = int(time.time())
+        return "Bearer " + sign_ed25519(SEED, dict(claims, iat=now, exp=now + 300, aud="app:" + THIS_APP))
+
+    def test_another_app_reaches_this_one_at_its_level(self):
+        with environment(LOCALITAS_APP_ID=THIS_APP):
+            claims = scope.require_scope(self.header(app=OTHER_APP, job="scan-attachments", permission="write"), scope.SCOPE_WRITE)
+            self.assertEqual(scope.caller_app(claims), OTHER_APP)
+            self.assertFalse(claims.get("user_id"))
+            self.assertFalse(claims.get("sys"))
+            with self.assertRaises(PermissionError):
+                scope.require_scope(self.header(app=OTHER_APP, permission="read"), scope.SCOPE_WRITE)
+            person = scope.require_scope(self.header(user_id="u1", permission="read", app=OTHER_APP), scope.SCOPE_READ)
+            self.assertEqual(scope.caller_app(person), "")
+
+
 class _Core(BaseHTTPRequestHandler):
     """Stands in for core: serves the identity public key and refreshes."""
     seen = []
