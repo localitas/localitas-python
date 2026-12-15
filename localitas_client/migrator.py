@@ -1,7 +1,9 @@
 """Embedded-style SQL migration runner — mirrors the Go client's migrator.go.
 
 Loads ``.sql`` files from a directory, tracks applied versions in a
-``schema_migrations`` table, and applies pending migrations idempotently.
+``schema_migrations`` table, which reaches its current shape through
+migrations of its own (bookkeeping.py), and applies pending migrations
+idempotently.
 Run this at app startup and from your ``POST /migrations/run`` endpoint.
 
 Filenames must match the platform timestamp format:
@@ -12,6 +14,13 @@ import logging
 import os
 import re
 import time
+
+from .bookkeeping import (
+    BOOKKEEPING_MIGRATIONS,
+    MIGRATIONS_TABLE_GENESIS,
+    RECORD_MIGRATION_ONCE,
+    record_statement,
+)
 
 _TIMESTAMP_RE = re.compile(r"^(\d{8})-(\d{6})-(\d{3})-(.+)\.sql$")
 _LEGACY_RE = re.compile(r"^(\d+)_(.+)\.sql$")
@@ -68,11 +77,10 @@ class Migrator:
         transaction is conditional on the version not being recorded yet: core
         skips the others' transactions, which leaves no failed write in its
         replicated log. A core without conditional transactions fails them on
-        the version's primary key instead, which is handled the same way."""
-        self._exec(
-            "CREATE TABLE IF NOT EXISTS schema_migrations ("
-            "version TEXT PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL)"
-        )
+        the version's primary key instead: a migration whose transaction
+        failed but whose version is then found recorded was applied by
+        another node."""
+        self._exec(MIGRATIONS_TABLE_GENESIS)
 
         result = self._query("SELECT version FROM schema_migrations")
         applied = {row[0] for row in (result or {}).get("rows") or []}
@@ -84,7 +92,7 @@ class Migrator:
                 if self._apply(version, name, sql):
                     _log.info("migration %s_%s was applied by another node", version, name)
             except Exception as exc:  # noqa: BLE001
-                if _is_version_taken(exc):
+                if self._recorded(version):
                     _log.info("migration %s_%s was applied by another node", version, name)
                     continue
                 if not _is_idempotent_error(exc):
@@ -96,10 +104,7 @@ class Migrator:
     def _apply(self, version, name, sql):
         """Apply one migration; True when it was skipped because its version
         was already recorded."""
-        record = (
-            "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
-            (version, name, int(time.time())),
-        )
+        record = (record_statement(version), (version, name, int(time.time())))
         result = self._exec_tx(
             [record] + [(stmt, ()) for stmt in _split_sql(sql)],
             (_VERSION_RECORDED, (version,)),
@@ -113,14 +118,15 @@ class Migrator:
             except Exception as exc:  # noqa: BLE001
                 if not _is_idempotent_error(exc):
                     raise
-        self._exec(
-            "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
-            version, name, int(time.time()),
-        )
+        self._exec(RECORD_MIGRATION_ONCE, version, name, int(time.time()))
 
-
-def _is_version_taken(exc):
-    return "UNIQUE constraint failed: schema_migrations.version" in str(exc)
+    def _recorded(self, version):
+        """True when ``version`` is recorded as applied."""
+        try:
+            result = self._query(_VERSION_RECORDED, version)
+        except Exception:  # noqa: BLE001
+            return False
+        return bool((result or {}).get("rows"))
 
 
 def _load_migrations(migrations_dir):
@@ -132,7 +138,7 @@ def _load_migrations(migrations_dir):
         with open(os.path.join(migrations_dir, fname), "r", encoding="utf-8") as fh:
             migrations.append((version, name, fh.read()))
     migrations.sort(key=lambda m: m[0])
-    return migrations
+    return list(BOOKKEEPING_MIGRATIONS) + migrations
 
 
 def _parse_filename(fname):
