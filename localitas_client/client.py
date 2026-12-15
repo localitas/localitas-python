@@ -454,6 +454,17 @@ class LocalitasClient:
         result = self._do("GET", "/api/users")
         return result.get("users", [])
 
+    def list_role_requests(self) -> dict:
+        """What every app asks for in its roles.json, read from the apps now:
+        {"requests": [{"app", "request", "role", "status"}], "problems": [...]},
+        status pending, approved or changed. Admins only."""
+        return self._do("GET", "/api/app-roles")
+
+    def approve_role_request(self, app: str, name: str) -> dict:
+        """Approve the role app asks for as name, as the app asks it now: it
+        is saved as a role for that app alone, returned. Admins only."""
+        return self._do("POST", f"/api/app-roles/{_esc(app)}/{_esc(name)}/approve")
+
     def list_groups(self) -> list[dict]:
         result = self._do("GET", "/api/groups")
         return result.get("groups", [])
