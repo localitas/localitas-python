@@ -139,6 +139,13 @@ class APIError(Exception):
         super().__init__(f"{method} {path}: {status_code} {body}")
 
 
+def is_refused(err) -> bool:
+    """Whether err is core refusing the request (a 4xx other than 408 and
+    429): asking again will be refused again, so a caller stops and says why
+    instead of retrying."""
+    return isinstance(err, APIError) and 400 <= err.status_code < 500 and err.status_code not in (408, 429)
+
+
 class LocalitasClient:
     """Client for the Localitas platform HTTP API.
 
@@ -169,6 +176,28 @@ class LocalitasClient:
 
     def with_token(self, token: str) -> "LocalitasClient":
         return LocalitasClient(self.base_url, token)
+
+    def for_job(self, source) -> "LocalitasClient":
+        """This client acting with the token core sent with a call (a request,
+        or its headers) when the call is a job's, minted for its try: what the
+        job's work does at core is what the roles give that job, for as long
+        as the try runs. This client itself for any other call."""
+        if isinstance(source, str) or not source:
+            return self
+        try:
+            headers = source.headers
+        except AttributeError:
+            headers = source
+        token = token_from_auth_header(_header(headers, "Authorization"))
+        if not token:
+            return self
+        try:
+            claims = parse_bearer_token(token)
+        except ValueError:
+            return self
+        if not claims.get("try"):
+            return self
+        return self.with_token(token)
 
     def _url(self, path: str) -> str:
         if not self.base_url:
@@ -1427,22 +1456,10 @@ class AutomationClient:
         the call is: it lasts as long as that try, a job of days included,
         and completes it. Any other call is completed with the app's own
         token."""
-        if isinstance(source, str) or not source:
+        job = self._client.for_job(source)
+        if job is self._client:
             return self
-        try:
-            headers = source.headers
-        except AttributeError:
-            headers = source
-        token = token_from_auth_header(_header(headers, "Authorization"))
-        if not token:
-            return self
-        try:
-            claims = parse_bearer_token(token)
-        except ValueError:
-            return self
-        if not claims.get("try"):
-            return self
-        return self._client.with_token(token).automation()
+        return job.automation()
 
     def run_async(self, run_id_or_request, work) -> bool:
         """Run ``work`` in a background thread and publish its result back to the

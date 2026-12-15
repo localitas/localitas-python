@@ -1,7 +1,7 @@
 from .client import (
     LocalitasClient, APIError, ConfigError, AppRef, Announcement, PubSubWS,
     AUTOMATION_RUN_ID_HEADER, IDEMPOTENCY_KEY_HEADER, PHASE_RAFT_READY, PHASE_READY, PHASE_SERVING,
-    default_token, websocket_url,
+    default_token, is_refused, websocket_url,
 )
 from .automation import (
     AppCall, CreateAutomationRequest, DAGConfig, DAGNode, EventTrigger, HTTPSettings, PeriodicTrigger, Sensor,
@@ -28,6 +28,7 @@ __all__ = [
     "time_sensor",
     "LocalitasClient",
     "APIError",
+    "is_refused",
     "ConfigError",
     "AppRef",
     "PubSubWS",
