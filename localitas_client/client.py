@@ -488,6 +488,13 @@ class LocalitasClient:
             "name": name, "url": url, "keychain_sync": keychain_sync, "data": data or {},
         })
 
+    def vault_update_secrets(self, public_id: str, data: dict) -> None:
+        """Replace credential public_id's secret data, keeping its name and
+        address: what a job writes for a token that rotates. A person needs
+        write on it; a job needs both sides: its owner shares it with
+        Localitas at write, and a role opens it to the job at write."""
+        self._do("PUT", f"/apps/vault/api/credentials/{_esc(public_id)}/secrets", {"data": data})
+
     def vault_delete_credential(self, public_id: str) -> None:
         self._do("DELETE", f"/apps/vault/api/credentials/{_esc(public_id)}")
 
