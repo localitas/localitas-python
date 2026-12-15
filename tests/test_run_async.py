@@ -82,6 +82,38 @@ class TestRunAsync(unittest.TestCase):
             call = self.core.next_call()
             self.assertEqual(call.headers.get("authorization"), "Bearer " + completes_with)
 
+    def test_the_work_calls_core_with_the_jobs_token(self):
+        """The work of a job core called makes its calls with the job's token,
+        through for_job, so a role given to that job is what the work gets;
+        a call that is not a job's works with the app's own token."""
+        self.core.routes["GET /api/users"] = (200, {"users": []})
+        seed = bytes([7]) * 32
+        scope.set_identity_public_keys(_b64(_ed25519.public_key(seed)))
+        self.addCleanup(scope.reset_identity_public_keys)
+        now = int(time.time())
+        job = _sign(seed, {"sys": True, "permission": "admin", "run": "r1", "try": "r1/sync/1", "iat": now, "exp": now + 3600})
+        person = _sign(seed, {"user_id": "u1", "email": "a@b.c", "permission": "write", "iat": now, "exp": now + 300})
+        app = LocalitasClient(self.core.url, "lt_app")
+        for sent, calls_with in ((job, job), (person, "lt_app"), ("", "lt_app")):
+            headers = {AUTOMATION_RUN_ID_HEADER: "r1", "Idempotency-Key": "r1/sync/1"}
+            if sent:
+                headers["Authorization"] = "Bearer " + sent
+            job_client = app.for_job(headers)
+            self.assertTrue(app.automation().run_async(headers, lambda: job_client.list_users()))
+            calls = [self.core.next_call(), self.core.next_call()]
+            users = [c for c in calls if c.path == "/api/users"]
+            self.assertEqual(len(users), 1, calls)
+            self.assertEqual(users[0].headers.get("authorization"), "Bearer " + calls_with)
+
+    def test_is_refused_tells_a_refusal_from_a_failure(self):
+        """Core refusing a request is no reason to ask again; core failing,
+        or being too busy, is."""
+        from localitas_client import APIError, is_refused
+
+        for status, want in ((403, True), (400, True), (404, True), (429, False), (408, False), (503, False)):
+            self.assertEqual(is_refused(APIError("GET", "/x", status, "")), want, status)
+        self.assertFalse(is_refused(OSError("connection refused")))
+
     def test_reads_a_plain_dict_case_insensitively(self):
         headers = {"localitas-automation-run-id": "r1", "idempotency-key": "r1/report/1"}
         self.assertTrue(self.automation.run_async(headers, lambda: None))
