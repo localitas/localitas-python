@@ -64,6 +64,32 @@ def rows(db_path, sql):
         conn.close()
 
 
+BOOKKEEPING = "00000000-000000-000"
+CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+
+def columns(db_path):
+    return rows(db_path, "SELECT name FROM pragma_table_info('schema_migrations') ORDER BY cid")
+
+
+def migration_records(db_path):
+    conn = sqlite3.connect(db_path)
+    try:
+        return conn.execute("SELECT version, id, name, created_at FROM schema_migrations ORDER BY version").fetchall()
+    finally:
+        conn.close()
+
+
+def ulid_millis(s):
+    """The Unix millisecond a ULID was made at, or None for no ULID."""
+    if len(s) != 26 or any(c not in CROCKFORD for c in s):
+        return None
+    ms = 0
+    for c in s[:10]:
+        ms = ms << 5 | CROCKFORD.index(c)
+    return ms
+
+
 class TestMigrator(unittest.TestCase):
     def setUp(self):
         self.db = os.path.join(tempfile.mkdtemp(), "app.sqlitedb")
@@ -75,8 +101,61 @@ class TestMigrator(unittest.TestCase):
         self.assertEqual(rows(self.db, "SELECT name FROM items"), ["default"])
         self.assertEqual(
             rows(self.db, "SELECT version FROM schema_migrations ORDER BY version"),
-            ["20260101-000000-000", "20260102-000000-000", "20260103-000000-000"],
+            [BOOKKEEPING, "20260101-000000-000", "20260102-000000-000", "20260103-000000-000"],
         )
+
+    def test_upgrades_an_old_bookkeeping_table_through_a_migration(self):
+        """A database whose migrations were recorded before records had IDs is
+        brought to the new shape by a migration, recorded like any other:
+        every record keeps its version and name, is made when it was applied,
+        with a ULID of that moment, and no migration runs again."""
+        conn = sqlite3.connect(self.db)
+        for stmt in (
+            "CREATE TABLE schema_migrations (version TEXT PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL)",
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, color TEXT)",
+            "INSERT INTO items (name) VALUES ('default')",
+            "INSERT INTO schema_migrations (version, name, applied_at) VALUES "
+            "('20260101-000000-000', 'tables', 1767225601), ('20260102-000000-000', 'seed', 1767312002), "
+            "('20260103-000000-000', 'column', 1767398403)",
+        ):
+            conn.execute(stmt)
+        conn.commit()
+        conn.close()
+
+        m, _ = sqlite_migrator(write_migrations(SEED), self.db)
+        m.run()
+
+        self.assertEqual(columns(self.db), ["version", "id", "name", "created_at"])
+        self.assertEqual(rows(self.db, "SELECT name FROM items"), ["default"])
+        records = migration_records(self.db)
+        self.assertEqual([r[0] for r in records], [BOOKKEEPING, "20260101-000000-000", "20260102-000000-000", "20260103-000000-000"])
+        self.assertEqual(records[0][2], "schema_migrations_ids")
+        want = {
+            "20260101-000000-000": ("tables", 1767225601),
+            "20260102-000000-000": ("seed", 1767312002),
+            "20260103-000000-000": ("column", 1767398403),
+        }
+        for version, record_id, name, created_at in records:
+            self.assertIsNotNone(ulid_millis(record_id), f"{version}: {record_id!r} is not a ULID")
+            if version in want:
+                self.assertEqual((name, created_at), want[version])
+                self.assertEqual(ulid_millis(record_id), created_at * 1000)
+        self.assertEqual(len({r[1] for r in records}), len(records))
+
+        m.run()
+        self.assertEqual(migration_records(self.db), records)
+
+    def test_a_new_database_gets_the_new_shape_through_the_migration(self):
+        """A new database gets the new shape through the same migration,
+        applied first, and every record has a ULID of the moment it was made."""
+        m, _ = sqlite_migrator(write_migrations(SEED), self.db)
+        m.run()
+        self.assertEqual(columns(self.db), ["version", "id", "name", "created_at"])
+        records = migration_records(self.db)
+        self.assertEqual([r[0] for r in records], [BOOKKEEPING, "20260101-000000-000", "20260102-000000-000", "20260103-000000-000"])
+        for version, record_id, _, created_at in records:
+            self.assertGreater(created_at, 0)
+            self.assertEqual(ulid_millis(record_id), created_at * 1000, version)
 
     def test_stale_node_is_skipped(self):
         d = write_migrations(SEED)
@@ -88,13 +167,18 @@ class TestMigrator(unittest.TestCase):
         self.assertEqual(rows(self.db, "SELECT name FROM items"), ["default"])
 
     def test_stale_node_on_a_core_without_conditions_does_not_reapply(self):
+        """Its transactions fail (on the version, or, for the bookkeeping
+        migration, on the shape the first node gave the table), change
+        nothing, and find the migration recorded, which run treats as done."""
         d = write_migrations(SEED)
         first, _ = sqlite_migrator(d, self.db)
         first.run()
         stale, _ = sqlite_migrator(d, self.db, conditional=False)
         for version, name, sql in stale._migrations:
-            with self.assertRaisesRegex(Exception, "UNIQUE constraint failed: schema_migrations.version"):
+            with self.assertRaises(Exception):
                 stale._apply(version, name, sql)
+            self.assertTrue(stale._recorded(version), version)
+        stale.run()
         self.assertEqual(rows(self.db, "SELECT name FROM items"), ["default"])
 
     def test_concurrent_runners_apply_each_migration_once(self):
@@ -126,7 +210,10 @@ class TestMigrator(unittest.TestCase):
         with self.assertRaisesRegex(Exception, "no such table: missing"):
             m.run()
         self.assertEqual(rows(self.db, "SELECT name FROM pragma_table_info('items')"), ["id"])
-        self.assertEqual(rows(self.db, "SELECT version FROM schema_migrations"), ["20260101-000000-000"])
+        self.assertEqual(
+            rows(self.db, "SELECT version FROM schema_migrations ORDER BY version"),
+            [BOOKKEEPING, "20260101-000000-000"],
+        )
 
     def test_records_schema_already_in_place(self):
         conn = sqlite3.connect(self.db)
@@ -140,7 +227,7 @@ class TestMigrator(unittest.TestCase):
         m.run()
         self.assertEqual(
             rows(self.db, "SELECT version FROM schema_migrations ORDER BY version"),
-            ["20260101-000000-000", "20260103-000000-000"],
+            [BOOKKEEPING, "20260101-000000-000", "20260103-000000-000"],
         )
 
     def test_reports_bad_sql(self):

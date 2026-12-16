@@ -15,6 +15,9 @@ NODE_URLS = ("http://localhost:9090", "http://localhost:9190")
 INTEG_TOKEN = "lt_integ_a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2"
 
 MIGRATION = "CREATE TABLE items (name TEXT); INSERT INTO items (name) VALUES ('default');"
+# The migration the nodes race; each applies the bookkeeping migration
+# before it too, in step but unwatched.
+RACED = "20260101-000000-000"
 
 
 class TestRacingMigrators(unittest.TestCase):
@@ -42,7 +45,8 @@ class TestRacingMigrators(unittest.TestCase):
             def exec_tx(statements, unless_exists):
                 barrier.wait(timeout=60)
                 result = commit(statements, unless_exists)
-                answers.append(result)
+                if unless_exists[1] == (RACED,):
+                    answers.append(result)
                 return result
 
             m._exec_tx = exec_tx
@@ -66,9 +70,10 @@ class TestRacingMigrators(unittest.TestCase):
         for client in self.clients:
             rows = client.sql_query(
                 self.db_id,
-                "SELECT (SELECT group_concat(name) FROM items), (SELECT group_concat(version) FROM schema_migrations)",
+                "SELECT (SELECT group_concat(name) FROM items), "
+                "(SELECT group_concat(version) FROM (SELECT version FROM schema_migrations ORDER BY version))",
             )["rows"]
-            self.assertEqual(rows, [["default", "20260101-000000-000"]])
+            self.assertEqual(rows, [["default", "00000000-000000-000," + RACED]])
 
 
 if __name__ == "__main__":
