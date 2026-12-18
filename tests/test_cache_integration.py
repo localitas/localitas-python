@@ -3,13 +3,16 @@
 Run: make integration-cluster-start && python -m pytest tests/test_cache_integration.py -v
 """
 import json
+import os
 import time
 import unittest
 
 from localitas_client import LocalitasClient
 from localitas_client.client import APIError
 
-INTEG_URL = "http://localhost:9090"
+# The integration cluster's node 1, which core's Makefile names.
+INTEG_URL = os.environ["INTEG_NODE1_URL"]
+INTEG_WS_URL = "ws" + INTEG_URL.removeprefix("http")
 # The integration cluster's seeded API token for alice@test.local
 # (core seeds/005_integ_api_token.sql).
 INTEG_TOKEN = "lt_integ_a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2"
@@ -364,7 +367,7 @@ class TestCacheWebSocket(unittest.TestCase):
         except ImportError:
             self.skipTest("websocket-client not installed")
 
-        ws_url = f"ws://localhost:9090/apps/cache/ws/{self.cache_name}"
+        ws_url = f"{INTEG_WS_URL}/apps/cache/ws/{self.cache_name}"
         ws = websocket.create_connection(ws_url, timeout=5, header=[f"Authorization: Bearer {INTEG_TOKEN}"])
 
         connected = json.loads(ws.recv())
@@ -412,7 +415,7 @@ class TestCacheWatch(unittest.TestCase):
 
     def _ws(self):
         from localitas_client.client import PubSubWS
-        ws = PubSubWS(f"ws://localhost:9090/apps/cache/ws/{self.cache_name}", token=INTEG_TOKEN)
+        ws = PubSubWS(f"{INTEG_WS_URL}/apps/cache/ws/{self.cache_name}", token=INTEG_TOKEN)
         self.addCleanup(ws.close)
         return ws
 
@@ -459,7 +462,7 @@ class TestCacheWatch(unittest.TestCase):
         seqs = [self.channel.publish(f"m{i}") for i in range(5)]
 
         got = queue.Queue()
-        ws = PubSubWS(f"ws://localhost:9090/apps/cache/ws/{self.cache_name}", token=INTEG_TOKEN, batch_size=2)
+        ws = PubSubWS(f"{INTEG_WS_URL}/apps/cache/ws/{self.cache_name}", token=INTEG_TOKEN, batch_size=2)
         self.addCleanup(ws.close)
         ws.subscribe("events", "batched", got.put)
         delivered = [got.get(timeout=10)["seq"] for _ in seqs]
