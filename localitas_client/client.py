@@ -465,6 +465,33 @@ class LocalitasClient:
         is saved as a role for that app alone, returned. Admins only."""
         return self._do("POST", f"/api/app-roles/{_esc(app)}/{_esc(name)}/approve")
 
+    # ── Cluster settings ───────────────────────────────────────
+    # A cluster setting is one value every node runs a key core declares
+    # with, replicated through Raft; it wins over each node's
+    # config-core.yaml until it is reset. Each key is answered as
+    # {"key", "description", "set", "value", "updated_by",
+    # "updated_by_email", "updated_at", "running"}, "value" and "running"
+    # the JSON of the key's type.
+
+    def cluster_settings(self) -> list[dict]:
+        """Every key core declares, its setting and what this node runs."""
+        return self._do("GET", "/api/cluster/settings").get("settings", [])
+
+    def cluster_setting(self, key: str) -> dict:
+        """One declared key; 404 for a key core does not declare."""
+        return self._do("GET", f"/api/cluster/settings/{_esc(key)}")
+
+    def set_cluster_setting(self, key: str, value: Any) -> dict:
+        """Make value, the key's type as JSON, what every node runs key
+        with. Admins only; an undeclared key or a value its type refuses is
+        refused (400) and nothing changes."""
+        return self._do("PUT", f"/api/cluster/settings/{_esc(key)}", {"value": value})
+
+    def reset_cluster_setting(self, key: str) -> dict:
+        """Remove key's setting: every node runs it from its own file
+        again. Admins only."""
+        return self._do("DELETE", f"/api/cluster/settings/{_esc(key)}")
+
     def list_groups(self) -> list[dict]:
         result = self._do("GET", "/api/groups")
         return result.get("groups", [])
