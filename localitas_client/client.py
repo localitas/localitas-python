@@ -1477,8 +1477,9 @@ class AutomationClient:
         return self._client._do("POST", "/apps/automation/api/automations", request.to_dict())
 
     def trigger(self, automation_id: str) -> dict:
-        """Trigger an automation and return the run."""
-        return self._client._do("POST", f"/apps/automation/api/automations/{automation_id}/trigger")
+        """Trigger an automation and return the run: by its ID, or, for a
+        job an app declared, by the key it was declared under."""
+        return self._client._do("POST", f"/apps/automation/api/automations/{_esc(automation_id)}/trigger")
 
     def get_run(self, run_id: str) -> dict:
         """Get a run by ID."""

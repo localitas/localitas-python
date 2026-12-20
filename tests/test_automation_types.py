@@ -60,6 +60,14 @@ class TestWireShape(unittest.TestCase):
         self.assertEqual(call.body, json.loads(FIXTURE.read_text()))
         self.assertEqual(call.headers["authorization"], "Bearer lt_app")
 
+    def test_trigger_by_the_key_a_job_was_declared_under(self):
+        path = "/apps/automation/api/automations/cron%3Anotes%3A%2Fapi%2Fsync/trigger"
+        core = LocalCore({"POST " + path: (202, {"id": "run_1", "status": "queued"})})
+        self.addCleanup(core.close)
+        run = LocalitasClient(core.url, "lt_app").automation().trigger("cron:notes:/api/sync")
+        self.assertEqual(run, {"id": "run_1", "status": "queued"})
+        self.assertEqual(core.next_call().path, path)
+
     def test_priority_weight_is_sent_only_when_set(self):
         settings = HTTPSettings(url="/apps/automation/api/events")
         self.assertEqual(http_node("a", "raft_leader", settings, priority_weight=5).to_dict()["priority_weight"], 5)
