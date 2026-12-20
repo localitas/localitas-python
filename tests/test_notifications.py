@@ -27,6 +27,10 @@ class TestCreateNotification(unittest.TestCase):
         self.client.create_notification("backup failed", to_admins=True)
         self.assertEqual(self.core.next_call().body["to"], {"admins": True})
 
+    def test_asks_core_to_push_it(self):
+        self.client.create_notification("backup failed", to_admins=True, delivery="push")
+        self.assertEqual(self.core.next_call().body["delivery"], "push")
+
 
 if __name__ == "__main__":
     unittest.main()

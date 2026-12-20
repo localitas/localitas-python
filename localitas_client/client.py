@@ -550,14 +550,17 @@ class LocalitasClient:
     # ── Notifications ──────────────────────────────────────────
 
     def create_notification(self, title: str, message: str = "", app: str = "", level: str = "",
-                            to_user_id: str = "", to_admins: bool = False) -> None:
+                            to_user_id: str = "", to_admins: bool = False, delivery: str = "") -> None:
         """Create a notification in the caller's inbox, or in the inbox named.
 
         A person's token may name nobody: it goes to their own inbox. The
         node's own token has no inbox and must name one: to_user_id, or
-        to_admins for everyone who is an admin.
+        to_admins for everyone who is an admin. delivery "push" also sends
+        it to each of its people's Pushover; "silent" shows no toast.
         """
         body = {"app": app, "level": level, "title": title, "message": message}
+        if delivery:
+            body["delivery"] = delivery
         if to_user_id:
             body["to"] = {"user_id": to_user_id}
         elif to_admins:
