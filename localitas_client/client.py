@@ -492,6 +492,14 @@ class LocalitasClient:
         again. Admins only."""
         return self._do("DELETE", f"/api/cluster/settings/{_esc(key)}")
 
+    def supervision(self) -> list[dict]:
+        """Whether each node's app instances take requests: one entry per
+        node, {"node_id", "version", "instances", "error"}, each instance
+        {"app", "node_id", "ready", "since", "reason", "failed_checks",
+        "failed_calls", "history"}. Each node checks its own instances; a
+        node that did not answer has "error"."""
+        return self._do("GET", "/api/system/supervision").get("nodes", [])
+
     def list_groups(self) -> list[dict]:
         result = self._do("GET", "/api/groups")
         return result.get("groups", [])
