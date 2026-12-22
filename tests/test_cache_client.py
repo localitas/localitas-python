@@ -9,7 +9,7 @@ import unittest
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-from localitas_client import LocalitasClient
+from localitas_client import InvalidCacheKeyError, LocalitasClient, NotTextError
 from localitas_client.client import APIError
 
 BASE = "/apps/cache/api/caches/test"
@@ -85,6 +85,26 @@ class CacheClientTestCase(unittest.TestCase):
 
     def assert_status(self, ctx, status: int):
         self.assertEqual(ctx.exception.status_code, status, ctx.exception.body)
+
+
+class TestCacheRefusals(CacheClientTestCase):
+    def test_dot_keys_and_values_that_are_not_text_are_refused_before_sending(self):
+        c = self.cache
+        key_calls = {
+            "get": lambda k: c.get(k), "get_consistent": lambda k: c.get_consistent(k), "ttl": lambda k: c.ttl(k),
+            "set": lambda k: c.set(k, "v"), "delete": lambda k: c.delete(k), "incr": lambda k: c.incr(k),
+            "incr_with_ttl": lambda k: c.incr_with_ttl(k), "expire": lambda k: c.expire(k, 60),
+            "set_nx": lambda k: c.set_nx(k, "v"), "get_set": lambda k: c.get_set(k, "v"),
+        }
+        for key in (".", ".."):
+            for name, call in key_calls.items():
+                with self.subTest(key=key, call=name), self.assertRaises(InvalidCacheKeyError):
+                    call(key)
+        for value in (b"\xff", bytearray(b"v"), "\ud800", "a\udc00b"):
+            for name, call in {"set": c.set, "set_nx": c.set_nx, "get_set": c.get_set}.items():
+                with self.subTest(value=value, call=name), self.assertRaises(NotTextError):
+                    call("k", value)
+        self.assertEqual(_CoreCacheFake.calls, [])
 
 
 class TestCacheKV(CacheClientTestCase):
