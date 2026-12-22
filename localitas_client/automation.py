@@ -7,6 +7,7 @@ Example::
         name="nightly-sync",
         trigger_type="periodic",
         trigger_config=TriggerConfig(periodic=PeriodicTrigger("0 3 * * *")),
+        is_enabled=True,  # created paused otherwise
         dag_config=DAGConfig("nightly-sync", "nightly-sync", nodes=[
             http_node("fetch", "any_node", HTTPSettings(app=AppCall("weather", "/api/sync"), method="POST")),
         ]),
@@ -388,7 +389,11 @@ class CreateAutomationRequest:
     trigger_type: str
     trigger_config: Optional[TriggerConfig] = None
     description: str = ""
-    is_enabled: bool = True
+    # An automation is created paused unless is_enabled says otherwise, as
+    # every SDK creates one and as Airflow creates a DAG
+    # (is_paused_upon_creation): its schedule or event starts it only once
+    # it is enabled.
+    is_enabled: bool = False
     node_id: Optional[str] = None
 
     def __post_init__(self):

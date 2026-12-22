@@ -1,6 +1,8 @@
 """Localitas Python SDK — mirrors the Go client at /client/client.go."""
 
+import base64
 import json
+import math
 import os
 import re
 import threading
@@ -56,6 +58,44 @@ def _json_int(literal: str):
 def _json_loads(text: str) -> Any:
     """Core's JSON answer, every number as exact as core wrote it."""
     return json.loads(text, parse_int=_json_int)
+
+
+# The reals JSON has no number for, as the data API names them.
+_NON_FINITE = {"Infinity": math.inf, "-Infinity": -math.inf, "NaN": math.nan}
+
+
+def _sql_value(value: Any) -> Any:
+    """A value as the data API writes it, as Python holds it. A number with
+    a point is a float and one without an int, so the JSON reads so already;
+    a blob, {"base64": ...}, is its bytes, and a real JSON has no number
+    for, {"real": "Infinity"}, the float."""
+    if isinstance(value, dict):
+        if value.keys() == {"base64"}:
+            return base64.b64decode(value["base64"], validate=True)
+        if value.keys() == {"real"}:
+            return _NON_FINITE[value["real"]]
+    return value
+
+
+def _sql_row(values: dict) -> dict:
+    """A row's values by column name, each as Python holds it."""
+    return {k: _sql_value(v) for k, v in values.items()}
+
+
+def _with_sql_values(row: Any) -> Any:
+    """A row the data API answers ({"values": {...}}) with its values as
+    Python holds them."""
+    if isinstance(row, dict) and isinstance(row.get("values"), dict):
+        row = {**row, "values": _sql_row(row["values"])}
+    return row
+
+
+def _json_default(value: Any) -> Any:
+    """What json.dumps cannot write: bytes are a blob, {"base64": ...}, as
+    the data API binds and answers one."""
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return {"base64": base64.b64encode(bytes(value)).decode("ascii")}
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
 
 
 # How a process learns where core is and which token it acts with: core
@@ -276,8 +316,12 @@ class LocalitasClient:
     def list_tables(self, db_id: str) -> list[dict]:
         return self._do("GET", f"/apps/data/api/databases/{_esc(db_id)}/tables")
 
+    # A row's values, and SQL's arguments and answers, are as Python holds
+    # them: int, float, str, bytes (a BLOB), None. Core writes each by its
+    # storage class (a REAL always with a point, a BLOB {"base64": ...}).
+
     def insert_row(self, db_id: str, table_id: str, values: dict) -> dict:
-        return self._do("POST", f"/apps/data/api/databases/{_esc(db_id)}/tables/{_esc(table_id)}/rows", {"values": values})
+        return _with_sql_values(self._do("POST", f"/apps/data/api/databases/{_esc(db_id)}/tables/{_esc(table_id)}/rows", {"values": values}))
 
     def update_row(self, db_id: str, table_id: str, row_id: str, values: dict) -> None:
         self._do("PUT", f"/apps/data/api/databases/{_esc(db_id)}/tables/{_esc(table_id)}/rows/{_esc(row_id)}", {"values": values})
@@ -286,10 +330,11 @@ class LocalitasClient:
         self._do("DELETE", f"/apps/data/api/databases/{_esc(db_id)}/tables/{_esc(table_id)}/rows/{_esc(row_id)}")
 
     def list_rows(self, db_id: str, table_id: str, limit: int = 100, offset: int = 0) -> list[dict]:
-        return self._do("GET", f"/apps/data/api/databases/{_esc(db_id)}/tables/{_esc(table_id)}/rows?limit={limit}&offset={offset}")
+        rows = self._do("GET", f"/apps/data/api/databases/{_esc(db_id)}/tables/{_esc(table_id)}/rows?limit={limit}&offset={offset}")
+        return [_with_sql_values(row) for row in rows or []]
 
     def get_row(self, db_id: str, table_id: str, row_id: str) -> dict:
-        return self._do("GET", f"/apps/data/api/databases/{_esc(db_id)}/tables/{_esc(table_id)}/rows/{_esc(row_id)}")
+        return _with_sql_values(self._do("GET", f"/apps/data/api/databases/{_esc(db_id)}/tables/{_esc(table_id)}/rows/{_esc(row_id)}"))
 
     # ── Raw SQL ────────────────────────────────────────────────
 
@@ -297,7 +342,12 @@ class LocalitasClient:
         return self._do("POST", f"/apps/data/api/databases/{_esc(db_id)}/exec", {"sql": sql, "args": list(args)})
 
     def sql_query(self, db_id: str, sql: str, *args) -> dict:
-        return self._do("POST", f"/apps/data/api/databases/{_esc(db_id)}/query", {"sql": sql, "args": list(args)})
+        """A read: {"columns", "types" (each column's declared type), "rows"},
+        each value as Python holds it."""
+        result = self._do("POST", f"/apps/data/api/databases/{_esc(db_id)}/query", {"sql": sql, "args": list(args)})
+        if isinstance(result, dict) and isinstance(result.get("rows"), list):
+            result["rows"] = [[_sql_value(v) for v in row] for row in result["rows"]]
+        return result
 
     def sql_transaction(self, db_id: str, statements: list[dict], unless_exists: dict | None = None) -> dict:
         """Apply statements ({"sql", "args"}) as one atomic transaction.
@@ -644,7 +694,7 @@ class LocalitasClient:
         url = self._url(path)
         data = None
         if body is not None:
-            data = json.dumps(body).encode()
+            data = json.dumps(body, default=_json_default).encode()
 
         req = Request(url, data=data, method=method)
         bearer = self._bearer()
