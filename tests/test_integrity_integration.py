@@ -255,28 +255,54 @@ class TestTypedValues(MigratedDatabase):
         rows = self.n1.sql_query(self.db, "SELECT hex(b), length(b), typeof(b) FROM vals ORDER BY id")["rows"]
         self.assertEqual(rows, [[v.hex().upper(), len(v), "blob"] for v in BLOBS])
 
-    def test_core_bug_an_integral_real_reads_back_as_a_float(self):
-        """CORE BUG, open: core's /query answers each cell through
-        encoding/json (apps/data/sql_routes.go:266-283), which writes a REAL
-        2.0 as the JSON number 2, so Python reads an int where the column
-        holds a float."""
-        self.n2.sql_exec(self.db, "INSERT INTO vals (id, f) VALUES (?, ?)", 1, 2.0)
-        [[value, kind]] = self.n1.sql_query(self.db, "SELECT f, typeof(f) FROM vals")["rows"]
-        self.assertEqual(kind, "real")
+    def test_an_integral_real_reads_back_as_a_float(self):
+        """Core writes a REAL always with its point (2.0), so a whole real
+        reads back as a float, in a REAL column and in one of no type."""
+        self.n2.sql_exec(self.db, "INSERT INTO vals (id, f, x) VALUES (?, ?, ?)", 1, 2.0, 3.0)
+        [[value, kind, untyped, untyped_kind]] = self.n1.sql_query(self.db, "SELECT f, typeof(f), x, typeof(x) FROM vals")["rows"]
+        self.assertEqual((kind, untyped_kind), ("real", "real"))
         self.assertIsInstance(value, float, f"REAL 2.0 read back as {value!r}")
+        self.assertIsInstance(untyped, float, f"REAL 3.0 read back as {untyped!r}")
+        self.assertEqual((value, untyped), (2.0, 3.0))
 
-    def test_core_bug_a_blob_reads_the_same_through_query_and_the_row_route(self):
-        """CORE BUG, open: the row routes answer a BLOB as the text it holds
-        (apps/data/blob_values_test.go:13), /query answers its bytes as
-        base64 (sql_routes.go:266-283, encoding/json of []byte), so one
-        value reads two ways and a BLOB on /query cannot be told from TEXT."""
+    def test_a_blob_reads_the_same_through_query_and_the_row_route(self):
+        """A BLOB reads back as its bytes through the query and the row
+        routes alike, never as text: a TEXT holding the blob's base64 reads
+        back as that text."""
         self.n2.sql_exec(self.db, "INSERT INTO vals (id, b, t) VALUES (?, CAST(? AS BLOB), ?)", 1, "a<b>", "YTxiPg==")
         table = next(t["id"] for t in self.n1.list_tables(self.db) if t["name"] == "vals")
         by_row = self.n1.get_row(self.db, table, "1")["values"]["b"]
         [[by_query, text]] = self.n1.sql_query(self.db, "SELECT b, t FROM vals")["rows"]
-        self.assertEqual(by_row, "a<b>")
+        self.assertEqual(by_row, b"a<b>")
+        self.assertEqual(text, "YTxiPg==")
         self.assertNotEqual(by_query, text, "a BLOB and a TEXT read back the same")
         self.assertEqual(by_query, by_row)
+
+    def test_bytes_bind_as_a_blob_and_read_back_as_bytes(self):
+        """bytes sent as an argument, through a transaction or a row's values,
+        are stored as a BLOB with every byte and read back as bytes through
+        the other node."""
+        self.n2.sql_exec(self.db, "INSERT INTO vals (id, b) VALUES (?, ?)", 0, BLOBS[0])
+        self.n2.sql_transaction(self.db, [
+            {"sql": "INSERT INTO vals (id, b) VALUES (?, ?)", "args": [n, v]} for n, v in enumerate(BLOBS) if n > 0
+        ])
+        table = next(t["id"] for t in self.n1.list_tables(self.db) if t["name"] == "vals")
+        self.n2.insert_row(self.db, table, {"id": 100, "b": bytes(range(255, -1, -1))})
+        rows = self.n1.sql_query(self.db, "SELECT b, typeof(b), hex(b) FROM vals ORDER BY id")["rows"]
+        want = BLOBS + [bytes(range(255, -1, -1))]
+        self.assertEqual(rows, [[v, "blob", v.hex().upper()] for v in want])
+        self.assertEqual(self.n1.get_row(self.db, table, "100")["values"]["b"], bytes(range(255, -1, -1)))
+
+    def test_an_infinity_sql_stores_reads_back_as_the_float(self):
+        """1e999 is +Inf to SQLite; it reads back as the float, while an
+        infinity sent as an argument is refused and stores nothing."""
+        self.n2.sql_exec(self.db, "INSERT INTO vals (id, f) VALUES (1, 1e999), (2, -1e999)")
+        rows = self.n1.sql_query(self.db, "SELECT f, typeof(f) FROM vals ORDER BY id")["rows"]
+        self.assertEqual(rows, [[math.inf, "real"], [-math.inf, "real"]])
+        with self.assertRaises(APIError) as ctx:
+            self.n2.sql_exec(self.db, "INSERT INTO vals (id, f) VALUES (?, ?)", 3, math.inf)
+        self.assertEqual(ctx.exception.status_code, 400)
+        self.assertEqual(self.n1.sql_query(self.db, "SELECT count(*) FROM vals")["rows"], [[2]])
 
 
 class TestVaultIntegrity(unittest.TestCase):
@@ -343,12 +369,9 @@ class TestClusterSettingsIntegrity(unittest.TestCase):
         self.assertEqual(ctx.exception.status_code, 400)
         self.assertFalse(self.n2.cluster_setting(SETTING)["set"])
 
-    def test_core_bug_an_unset_key_reports_the_value_the_node_runs(self):
-        """CORE BUG, open: an unset core.supervise.check_interval runs 10s
-        (config.SuperviseConfig.Interval, internal/config/config.go:381),
-        but /api/cluster/settings answers the raw zero field as running,
-        "0s" (settings/keys.go:109, durationKey.Value), a value the key's
-        own check (least 1s) refuses."""
+    def test_an_unset_key_reports_the_value_the_node_runs(self):
+        """An unset core.supervise.check_interval runs 10s, and that is what
+        /api/cluster/settings answers as running, never the raw zero field."""
         got = self.n1.cluster_setting("core.supervise.check_interval")
         self.assertFalse(got["set"])
         self.assertEqual(got["running"], "10s")
@@ -445,7 +468,7 @@ class TestAutomationIntegrity(unittest.TestCase):
 
         name = unique("py_integrity_job")
         auto = n1.automation().create(CreateAutomationRequest(
-            name=name, trigger_type="manual",
+            name=name, trigger_type="manual", is_enabled=True,
             dag_config=DAGConfig(dag_id=name, name=name, nodes=[http_node("work", "any_node", HTTPSettings(
                 url=f"http://{host}:{port}/work", method="POST", max_retries=0, timeout_ms=5000))]),
         ))
@@ -459,6 +482,20 @@ class TestAutomationIntegrity(unittest.TestCase):
         self.assertEqual(calls[0]["Localitas-Automation-Run-ID"], run["id"])
         self.assertNotEqual(calls[0]["Idempotency-Key"], "")
         self.assertEqual(n1.automation().get_run(run["id"])["result"], asdict(JOB_RESULT))
+
+    def test_an_automation_is_created_paused_unless_enabled(self):
+        """As every SDK and Airflow (is_paused_upon_creation): one created
+        without is_enabled is disabled on both nodes."""
+        n1, n2 = nodes()
+        name = unique("py_integrity_paused")
+        auto = n1.automation().create(CreateAutomationRequest(
+            name=name, trigger_type="manual",
+            dag_config=DAGConfig(dag_id=name, name=name, nodes=[http_node("work", "any_node", HTTPSettings(
+                url="http://192.0.2.1/work", method="POST", max_retries=0, timeout_ms=1000))]),
+        ))
+        self.addCleanup(n1._do, "DELETE", f"/apps/automation/api/automations/{auto['id']}")
+        self.assertFalse(auto["is_enabled"])
+        self.assertFalse(n2._do("GET", f"/apps/automation/api/automations/{auto['id']}")["is_enabled"])
 
 
 class TestPubSubIntegrity(unittest.TestCase):
