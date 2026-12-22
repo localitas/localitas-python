@@ -191,6 +191,49 @@ class APIError(Exception):
         super().__init__(f"{method} {path}: {status_code} {body}")
 
 
+class InvalidCacheKeyError(ValueError):
+    """A cache key refused before it is sent: "." and ".." are a URL's dot
+    segments, which clients and servers resolve away (RFC 3986 §5.2.4), so a
+    request for them reaches another key. Core answers 400 for them; Google
+    Cloud Storage forbids the object names "." and ".." alike."""
+
+
+class NotTextError(ValueError):
+    """A value refused before it is sent: a store of text (a vault secret, a
+    cache value) was given bytes, or a str holding a lone surrogate, which
+    is no Unicode text and would read back as U+FFFD. Core answers 400 for
+    one that arrives. Keep bytes as text: base64 or hex them."""
+
+
+def _cache_key(key: str) -> str:
+    """key escaped for a cache path, or InvalidCacheKeyError for "." and ".."."""
+    if key in (".", ".."):
+        raise InvalidCacheKeyError(f'a cache key cannot be "." or "..": {key!r}')
+    return _esc(key)
+
+
+def _text(what: str, value):
+    """value, or NotTextError when it is bytes or a str that is not text."""
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        raise NotTextError(f"{what} is bytes, not text: base64 or hex them")
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            raise NotTextError(f"{what} holds a lone surrogate, not text") from None
+    return value
+
+
+def _credential_text(name, url, data) -> None:
+    """NotTextError unless the credential's name, URL and secrets are text:
+    vault secrets are text, as HashiCorp Vault's KV values are JSON strings."""
+    _text("the credential's name", name)
+    _text("the credential's URL", url)
+    for k, v in (data or {}).items():
+        _text("a secret's key", k)
+        _text(f"the secret {k!r}", v)
+
+
 def is_refused(err) -> bool:
     """Whether err is core refusing the request (a 4xx other than 408 and
     429): asking again will be refused again, so a caller stops and says why
@@ -576,11 +619,15 @@ class LocalitasClient:
         return self._do("GET", f"/apps/vault/api/credentials/{_esc(public_id)}/secrets")
 
     def vault_create_credential(self, name: str, url: str = "", keychain_sync: bool = False, data: Optional[dict] = None) -> dict:
+        """Create a credential holding the secrets data, which are text:
+        bytes, or a str holding a lone surrogate, raise NotTextError."""
+        _credential_text(name, url, data)
         return self._do("POST", "/apps/vault/api/credentials", {
             "name": name, "url": url, "keychain_sync": keychain_sync, "data": data or {},
         })
 
     def vault_update_credential(self, public_id: str, name: str, url: str = "", keychain_sync: bool = False, data: Optional[dict] = None) -> None:
+        _credential_text(name, url, data)
         self._do("PUT", f"/apps/vault/api/credentials/{_esc(public_id)}", {
             "name": name, "url": url, "keychain_sync": keychain_sync, "data": data or {},
         })
@@ -589,7 +636,9 @@ class LocalitasClient:
         """Replace credential public_id's secret data, keeping its name and
         address: what a job writes for a token that rotates. A person needs
         write on it; a job needs both sides: its owner shares it with
-        Localitas at write, and a role opens it to the job at write."""
+        Localitas at write, and a role opens it to the job at write. The
+        secrets are text (NotTextError)."""
+        _credential_text("", "", data)
         self._do("PUT", f"/apps/vault/api/credentials/{_esc(public_id)}/secrets", {"data": data})
 
     def vault_delete_credential(self, public_id: str) -> None:
@@ -993,14 +1042,14 @@ class CacheRef:
 
     def get(self, key: str) -> Optional[str]:
         """Get a key's value. Returns None on miss."""
-        return self._get(f"{self._base}/keys/{_esc(key)}")
+        return self._get(f"{self._base}/keys/{_cache_key(key)}")
 
     def get_consistent(self, key: str) -> Optional[str]:
         """``get`` that sees every write committed before it, through whichever
         node it entered: a plain read answers from that node's own copy, which
         may not yet hold a write made through another node a moment ago. Use
         it where a stale value is wrong, such as a count of failed logons."""
-        return self._get(f"{self._base}/keys/{_esc(key)}?consistent=true")
+        return self._get(f"{self._base}/keys/{_cache_key(key)}?consistent=true")
 
     def _get(self, path: str) -> Optional[str]:
         try:
@@ -1011,14 +1060,17 @@ class CacheRef:
             raise
 
     def set(self, key: str, value: str, ttl: int = 0) -> None:
-        """Set a key with optional TTL in seconds. TTL 0 = no expiry."""
-        self._client._cache_do("PUT", f"{self._base}/keys/{_esc(key)}", {"value": value, "ttl": ttl})
+        """Set a key with optional TTL in seconds. TTL 0 = no expiry. The
+        value is text: bytes, or a str holding a lone surrogate, raise
+        NotTextError."""
+        path = f"{self._base}/keys/{_cache_key(key)}"
+        self._client._cache_do("PUT", path, {"value": _text(f"the value of cache key {key!r}", value), "ttl": ttl})
 
     def ttl(self, key: str) -> int:
         """Remaining time-to-live in seconds: -1 if the key has no expiry, -2
         if it doesn't exist or has expired. An unknown cache raises."""
         try:
-            result = self._client._cache_do("GET", f"{self._base}/keys/{_esc(key)}")
+            result = self._client._cache_do("GET", f"{self._base}/keys/{_cache_key(key)}")
             return result.get("ttl_remaining", 0)
         except APIError as e:
             if _is_miss(e):
@@ -1029,7 +1081,7 @@ class CacheRef:
         """Set or update the TTL (seconds) of an existing key. Returns False
         if the key doesn't exist; a non-positive ttl raises (400)."""
         try:
-            self._client._cache_do("POST", f"{self._base}/keys/expire/{_esc(key)}", {"ttl": ttl})
+            self._client._cache_do("POST", f"{self._base}/keys/expire/{_cache_key(key)}", {"ttl": ttl})
             return True
         except APIError as e:
             if _is_miss(e):
@@ -1038,26 +1090,28 @@ class CacheRef:
 
     def get_set(self, key: str, value: str, ttl: int = 0) -> Optional[str]:
         """Atomically set a key and return its old value, or None if it had none."""
-        result = self._client._cache_do("POST", f"{self._base}/keys/getset/{_esc(key)}", {"value": value, "ttl": ttl})
+        path = f"{self._base}/keys/getset/{_cache_key(key)}"
+        result = self._client._cache_do("POST", path, {"value": _text(f"the value of cache key {key!r}", value), "ttl": ttl})
         return result.get("old_value") if result.get("had_old") else None
 
     def delete(self, key: str) -> None:
         """Delete a key."""
-        self._client._cache_do("DELETE", f"{self._base}/keys/{_esc(key)}")
+        self._client._cache_do("DELETE", f"{self._base}/keys/{_cache_key(key)}")
 
     def incr(self, key: str, delta: int = 1) -> int:
         """Atomically increment a key. Creates with delta if missing."""
-        result = self._client._cache_do("POST", f"{self._base}/keys/incr/{_esc(key)}", {"delta": delta})
+        result = self._client._cache_do("POST", f"{self._base}/keys/incr/{_cache_key(key)}", {"delta": delta})
         return result.get("value", 0)
 
     def incr_with_ttl(self, key: str, delta: int = 1, ttl: int = 60) -> int:
         """Atomic increment + set TTL only on first call. For rate limiting."""
-        result = self._client._cache_do("POST", f"{self._base}/keys/incrttl/{_esc(key)}", {"delta": delta, "ttl": ttl})
+        result = self._client._cache_do("POST", f"{self._base}/keys/incrttl/{_cache_key(key)}", {"delta": delta, "ttl": ttl})
         return result.get("value", 0)
 
     def set_nx(self, key: str, value: str, ttl: int = 0) -> bool:
         """Set only if key doesn't exist. Returns True if set. For distributed locks."""
-        result = self._client._cache_do("POST", f"{self._base}/keys/setnx/{_esc(key)}", {"value": value, "ttl": ttl})
+        path = f"{self._base}/keys/setnx/{_cache_key(key)}"
+        result = self._client._cache_do("POST", path, {"value": _text(f"the value of cache key {key!r}", value), "ttl": ttl})
         return result.get("acquired", False)
 
     def keys(self, pattern: str = "*") -> list[str]:
