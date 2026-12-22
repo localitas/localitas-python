@@ -1,5 +1,6 @@
 from .client import (
-    LocalitasClient, APIError, ConfigError, InvalidCacheKeyError, NotTextError, AppRef, Announcement, PubSubWS,
+    LocalitasClient, APIError, ConfigError, InvalidCacheKeyError, NotTextError, TransportError, AppRef, Announcement,
+    PubSubWS,
     AUTOMATION_RUN_ID_HEADER, IDEMPOTENCY_KEY_HEADER, PHASE_RAFT_READY, PHASE_READY, PHASE_SERVING,
     default_token, is_refused, websocket_url,
 )
@@ -30,6 +31,7 @@ __all__ = [
     "APIError",
     "InvalidCacheKeyError",
     "NotTextError",
+    "TransportError",
     "is_refused",
     "ConfigError",
     "AppRef",
