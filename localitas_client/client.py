@@ -46,6 +46,18 @@ def _now() -> float:
     return time.time()
 
 
+def _json_int(literal: str):
+    """A JSON integer literal as Python reads it, but "-0": core (Go) writes
+    a float -0.0 so, which int() reads as 0, losing its sign. No integer is
+    written "-0"."""
+    return -0.0 if literal == "-0" else int(literal)
+
+
+def _json_loads(text: str) -> Any:
+    """Core's JSON answer, every number as exact as core wrote it."""
+    return json.loads(text, parse_int=_json_int)
+
+
 # How a process learns where core is and which token it acts with: core
 # gives an app it starts (a container, a FaaS function) CORE_URL and
 # LOCALITAS_API_TOKEN, and writes the same variables, with its loopback URL,
@@ -645,7 +657,7 @@ class LocalitasClient:
             with urlopen(req, timeout=timeout) as resp:
                 resp_body = resp.read().decode()
                 if resp_body:
-                    return json.loads(resp_body)
+                    return _json_loads(resp_body)
                 return None
         except HTTPError as e:
             raise APIError(method, path, e.code, e.read().decode()) from None
