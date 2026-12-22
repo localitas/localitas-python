@@ -9,6 +9,7 @@ import threading
 import time
 import urllib.parse
 from collections.abc import Mapping
+from http.client import HTTPException
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 from urllib.request import Request, urlopen
@@ -189,6 +190,29 @@ class APIError(Exception):
         self.status_code = status_code
         self.body = body
         super().__init__(f"{method} {path}: {status_code} {body}")
+
+
+class TransportError(URLError):
+    """A call core gave no answer to: the connection was refused or dropped,
+    or the answer did not come in time. It names the call and the node it
+    went to, as Go's *url.Error does; ``reason`` is the error underneath. A
+    write that ends so may have been applied, unless the connection was
+    refused: it is not sent again."""
+
+    def __init__(self, method: str, url: str, reason: BaseException):
+        super().__init__(reason)
+        self.method = method
+        self.url = url
+
+    def __str__(self) -> str:
+        return f"{self.method} {self.url}: {self.reason}"
+
+
+def _transport_error(method: str, url: str, e: BaseException) -> TransportError:
+    """e, a call that got no HTTP answer, as the TransportError naming it."""
+    if isinstance(e, URLError) and isinstance(e.reason, BaseException):
+        e = e.reason
+    return TransportError(method, url, e)
 
 
 class InvalidCacheKeyError(ValueError):
@@ -485,13 +509,16 @@ class LocalitasClient:
         whether the node is ready, its phase now, and core's Retry-After."""
         query = urllib.parse.urlencode({"phase": phase, "timeout": f"{_READY_POLL_TIMEOUT}s"})
         path = f"/api/system/ready?{query}"
+        url = self._url(path)
         try:
-            with urlopen(Request(self._url(path)), timeout=_READY_POLL_TIMEOUT + 30) as resp:
+            with urlopen(Request(url), timeout=_READY_POLL_TIMEOUT + 30) as resp:
                 status, body, headers = resp.status, resp.read().decode(), resp.headers
         except HTTPError as e:
             status, body, headers = e.code, e.read().decode(), e.headers
             if status != 503:
                 raise APIError("GET", path, status, body) from None
+        except (OSError, HTTPException) as e:
+            raise _transport_error("GET", url, e) from e
         try:
             answer = json.loads(body)
         except ValueError:
@@ -668,7 +695,8 @@ class LocalitasClient:
 
     def ingest_dogstatsd(self, lines: str) -> int:
         """Ingest DogStatsD-format metric lines (text/plain). Returns accepted count."""
-        req = Request(self._url("/apps/tsdb/api/ingest"), data=lines.encode(), method="POST")
+        url = self._url("/apps/tsdb/api/ingest")
+        req = Request(url, data=lines.encode(), method="POST")
         bearer = self._bearer()
         if bearer:
             req.add_header("Authorization", f"Bearer {bearer}")
@@ -676,9 +704,11 @@ class LocalitasClient:
         try:
             with urlopen(req, timeout=30) as resp:
                 resp_body = resp.read().decode()
-                return (json.loads(resp_body).get("accepted", 0) if resp_body else 0)
         except HTTPError as e:
             raise APIError("POST", "/apps/tsdb/api/ingest", e.code, e.read().decode()) from None
+        except (OSError, HTTPException) as e:
+            raise _transport_error("POST", url, e) from e
+        return json.loads(resp_body).get("accepted", 0) if resp_body else 0
 
     # ── Notifications ──────────────────────────────────────────
 
@@ -769,11 +799,13 @@ class LocalitasClient:
         try:
             with urlopen(req, timeout=timeout) as resp:
                 resp_body = resp.read().decode()
-                if resp_body:
-                    return _json_loads(resp_body)
-                return None
         except HTTPError as e:
             raise APIError(method, path, e.code, e.read().decode()) from None
+        except (OSError, HTTPException) as e:
+            raise _transport_error(method, url, e) from e
+        if resp_body:
+            return _json_loads(resp_body)
+        return None
 
     def _cache_do(self, method: str, path: str, body: Any = None) -> Any:
         """Call a cache data endpoint and return the result of core's envelope.
