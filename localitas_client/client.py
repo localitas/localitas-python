@@ -172,6 +172,20 @@ def _text(what: str, value):
     return value
 
 
+def _texts(what: str, value) -> None:
+    """NotTextError unless every string in value (a JSON body: dicts, lists,
+    their keys and their items) is text."""
+    if isinstance(value, dict):
+        for k, v in value.items():
+            _texts(what, k)
+            _texts(what, v)
+    elif isinstance(value, (list, tuple)):
+        for v in value:
+            _texts(what, v)
+    else:
+        _text(what, value)
+
+
 def _credential_text(name, url, data) -> None:
     """NotTextError unless the credential's name, URL and secrets are text:
     vault secrets are text, as HashiCorp Vault's KV values are JSON strings."""
@@ -627,8 +641,8 @@ class LocalitasClient:
     # ── Cache ──────────────────────────────────────────────────
 
     def create_cache(self, name: str) -> None:
-        """Create a named in-memory cache."""
-        self._do("POST", "/apps/cache/api/caches", {"name": name})
+        """Create a named in-memory cache. Its name is text (NotTextError)."""
+        self._do("POST", "/apps/cache/api/caches", {"name": _text("a cache's name", name)})
 
     def list_caches(self) -> list[dict]:
         """List all named caches."""
@@ -700,7 +714,10 @@ class LocalitasClient:
             raise APIError(method, path, e.code, e.read().decode()) from None
 
     def _cache_do(self, method: str, path: str, body: Any = None) -> Any:
-        """Call a cache data endpoint and return the result of core's envelope."""
+        """Call a cache data endpoint and return the result of core's envelope.
+        Every string the cache is given is text: a body holding bytes, or a
+        str with a lone surrogate, raises NotTextError before it is sent."""
+        _texts("a cache's string", body)
         resp = self._do(method, path, body)
         if not isinstance(resp, dict) or "result" not in resp:
             raise ValueError(f"{method} {path}: response has no result envelope: {resp!r}")
@@ -1759,7 +1776,9 @@ class PubSubWS:
 
     def publish(self, channel: str, value: str,
                 max_size: int = 0, max_age_seconds: int = 0):
-        """Publish a message to a channel."""
+        """Publish a message to a channel. The message is text: bytes, or a
+        str with a lone surrogate, raise NotTextError before it is sent."""
+        _texts("a message", [channel, value])
         msg: dict[str, Any] = {"action": "publish", "channel": channel, "value": value}
         if max_size > 0:
             msg["max_size"] = max_size

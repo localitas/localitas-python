@@ -9,7 +9,7 @@ import unittest
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-from localitas_client import InvalidCacheKeyError, LocalitasClient, NotTextError
+from localitas_client import InvalidCacheKeyError, LocalitasClient, NotTextError, PubSubWS
 from localitas_client.client import APIError
 
 BASE = "/apps/cache/api/caches/test"
@@ -105,6 +105,36 @@ class TestCacheRefusals(CacheClientTestCase):
                 with self.subTest(value=value, call=name), self.assertRaises(NotTextError):
                     call("k", value)
         self.assertEqual(_CoreCacheFake.calls, [])
+
+    def test_every_structure_refuses_strings_that_are_not_text_before_sending(self):
+        c = self.cache
+        calls = {
+            "hash set field": lambda bad: c.hash("h").set({bad: "v"}),
+            "hash set value": lambda bad: c.hash("h").set({"f": bad}),
+            "hash from_json": lambda bad: c.hash("h").from_json(bad),
+            "list lpush": lambda bad: c.list("l").lpush("ok", bad),
+            "list rpush": lambda bad: c.list("l").rpush(bad),
+            "set add": lambda bad: c.set_store("s").add(bad),
+            "set rem": lambda bad: c.set_store("s").rem(bad),
+            "zset add": lambda bad: c.sorted_set("z").add((bad, 1)),
+            "zset rem": lambda bad: c.sorted_set("z").rem(bad),
+            "zset incr_by": lambda bad: c.sorted_set("z").incr_by(bad, 1),
+            "queue enqueue": lambda bad: c.queue("q").enqueue(bad),
+            "stack push": lambda bad: c.stack("st").push(bad),
+            "pubsub publish": lambda bad: c.pubsub("ch").publish(bad),
+            "create_cache": lambda bad: self.client.create_cache(bad),
+        }
+        for bad in (b"\xff", "\ud800", "a\udc00b"):
+            for name, call in calls.items():
+                with self.subTest(call=name, value=bad), self.assertRaises(NotTextError):
+                    call(bad)
+        self.assertEqual(_CoreCacheFake.calls, [])
+
+    def test_a_socket_publish_that_is_not_text_is_refused(self):
+        ws = PubSubWS("ws://127.0.0.1:1/apps/cache/ws/test")
+        self.addCleanup(ws.close)
+        with self.assertRaises(NotTextError):
+            ws.publish("ch", "\ud800")
 
 
 class TestCacheKV(CacheClientTestCase):
