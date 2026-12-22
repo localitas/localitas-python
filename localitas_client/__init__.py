@@ -1,5 +1,5 @@
 from .client import (
-    LocalitasClient, APIError, ConfigError, AppRef, Announcement, PubSubWS,
+    LocalitasClient, APIError, ConfigError, InvalidCacheKeyError, NotTextError, AppRef, Announcement, PubSubWS,
     AUTOMATION_RUN_ID_HEADER, IDEMPOTENCY_KEY_HEADER, PHASE_RAFT_READY, PHASE_READY, PHASE_SERVING,
     default_token, is_refused, websocket_url,
 )
@@ -28,6 +28,8 @@ __all__ = [
     "time_sensor",
     "LocalitasClient",
     "APIError",
+    "InvalidCacheKeyError",
+    "NotTextError",
     "is_refused",
     "ConfigError",
     "AppRef",

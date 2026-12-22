@@ -1,6 +1,8 @@
 """Localitas Python SDK — mirrors the Go client at /client/client.go."""
 
+import base64
 import json
+import math
 import os
 import re
 import threading
@@ -44,6 +46,56 @@ _REDIAL_MAX = 5.0
 
 def _now() -> float:
     return time.time()
+
+
+def _json_int(literal: str):
+    """A JSON integer literal as Python reads it, but "-0": core (Go) writes
+    a float -0.0 so, which int() reads as 0, losing its sign. No integer is
+    written "-0"."""
+    return -0.0 if literal == "-0" else int(literal)
+
+
+def _json_loads(text: str) -> Any:
+    """Core's JSON answer, every number as exact as core wrote it."""
+    return json.loads(text, parse_int=_json_int)
+
+
+# The reals JSON has no number for, as the data API names them.
+_NON_FINITE = {"Infinity": math.inf, "-Infinity": -math.inf, "NaN": math.nan}
+
+
+def _sql_value(value: Any) -> Any:
+    """A value as the data API writes it, as Python holds it. A number with
+    a point is a float and one without an int, so the JSON reads so already;
+    a blob, {"base64": ...}, is its bytes, and a real JSON has no number
+    for, {"real": "Infinity"}, the float."""
+    if isinstance(value, dict):
+        if value.keys() == {"base64"}:
+            return base64.b64decode(value["base64"], validate=True)
+        if value.keys() == {"real"}:
+            return _NON_FINITE[value["real"]]
+    return value
+
+
+def _sql_row(values: dict) -> dict:
+    """A row's values by column name, each as Python holds it."""
+    return {k: _sql_value(v) for k, v in values.items()}
+
+
+def _with_sql_values(row: Any) -> Any:
+    """A row the data API answers ({"values": {...}}) with its values as
+    Python holds them."""
+    if isinstance(row, dict) and isinstance(row.get("values"), dict):
+        row = {**row, "values": _sql_row(row["values"])}
+    return row
+
+
+def _json_default(value: Any) -> Any:
+    """What json.dumps cannot write: bytes are a blob, {"base64": ...}, as
+    the data API binds and answers one."""
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return {"base64": base64.b64encode(bytes(value)).decode("ascii")}
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
 
 
 # How a process learns where core is and which token it acts with: core
@@ -137,6 +189,63 @@ class APIError(Exception):
         self.status_code = status_code
         self.body = body
         super().__init__(f"{method} {path}: {status_code} {body}")
+
+
+class InvalidCacheKeyError(ValueError):
+    """A cache key refused before it is sent: "." and ".." are a URL's dot
+    segments, which clients and servers resolve away (RFC 3986 §5.2.4), so a
+    request for them reaches another key. Core answers 400 for them; Google
+    Cloud Storage forbids the object names "." and ".." alike."""
+
+
+class NotTextError(ValueError):
+    """A value refused before it is sent: a store of text (a vault secret, a
+    cache value) was given bytes, or a str holding a lone surrogate, which
+    is no Unicode text and would read back as U+FFFD. Core answers 400 for
+    one that arrives. Keep bytes as text: base64 or hex them."""
+
+
+def _cache_key(key: str) -> str:
+    """key escaped for a cache path, or InvalidCacheKeyError for "." and ".."."""
+    if key in (".", ".."):
+        raise InvalidCacheKeyError(f'a cache key cannot be "." or "..": {key!r}')
+    return _esc(key)
+
+
+def _text(what: str, value):
+    """value, or NotTextError when it is bytes or a str that is not text."""
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        raise NotTextError(f"{what} is bytes, not text: base64 or hex them")
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            raise NotTextError(f"{what} holds a lone surrogate, not text") from None
+    return value
+
+
+def _texts(what: str, value) -> None:
+    """NotTextError unless every string in value (a JSON body: dicts, lists,
+    their keys and their items) is text."""
+    if isinstance(value, dict):
+        for k, v in value.items():
+            _texts(what, k)
+            _texts(what, v)
+    elif isinstance(value, (list, tuple)):
+        for v in value:
+            _texts(what, v)
+    else:
+        _text(what, value)
+
+
+def _credential_text(name, url, data) -> None:
+    """NotTextError unless the credential's name, URL and secrets are text:
+    vault secrets are text, as HashiCorp Vault's KV values are JSON strings."""
+    _text("the credential's name", name)
+    _text("the credential's URL", url)
+    for k, v in (data or {}).items():
+        _text("a secret's key", k)
+        _text(f"the secret {k!r}", v)
 
 
 def is_refused(err) -> bool:
@@ -264,8 +373,12 @@ class LocalitasClient:
     def list_tables(self, db_id: str) -> list[dict]:
         return self._do("GET", f"/apps/data/api/databases/{_esc(db_id)}/tables")
 
+    # A row's values, and SQL's arguments and answers, are as Python holds
+    # them: int, float, str, bytes (a BLOB), None. Core writes each by its
+    # storage class (a REAL always with a point, a BLOB {"base64": ...}).
+
     def insert_row(self, db_id: str, table_id: str, values: dict) -> dict:
-        return self._do("POST", f"/apps/data/api/databases/{_esc(db_id)}/tables/{_esc(table_id)}/rows", {"values": values})
+        return _with_sql_values(self._do("POST", f"/apps/data/api/databases/{_esc(db_id)}/tables/{_esc(table_id)}/rows", {"values": values}))
 
     def update_row(self, db_id: str, table_id: str, row_id: str, values: dict) -> None:
         self._do("PUT", f"/apps/data/api/databases/{_esc(db_id)}/tables/{_esc(table_id)}/rows/{_esc(row_id)}", {"values": values})
@@ -274,10 +387,11 @@ class LocalitasClient:
         self._do("DELETE", f"/apps/data/api/databases/{_esc(db_id)}/tables/{_esc(table_id)}/rows/{_esc(row_id)}")
 
     def list_rows(self, db_id: str, table_id: str, limit: int = 100, offset: int = 0) -> list[dict]:
-        return self._do("GET", f"/apps/data/api/databases/{_esc(db_id)}/tables/{_esc(table_id)}/rows?limit={limit}&offset={offset}")
+        rows = self._do("GET", f"/apps/data/api/databases/{_esc(db_id)}/tables/{_esc(table_id)}/rows?limit={limit}&offset={offset}")
+        return [_with_sql_values(row) for row in rows or []]
 
     def get_row(self, db_id: str, table_id: str, row_id: str) -> dict:
-        return self._do("GET", f"/apps/data/api/databases/{_esc(db_id)}/tables/{_esc(table_id)}/rows/{_esc(row_id)}")
+        return _with_sql_values(self._do("GET", f"/apps/data/api/databases/{_esc(db_id)}/tables/{_esc(table_id)}/rows/{_esc(row_id)}"))
 
     # ── Raw SQL ────────────────────────────────────────────────
 
@@ -285,7 +399,12 @@ class LocalitasClient:
         return self._do("POST", f"/apps/data/api/databases/{_esc(db_id)}/exec", {"sql": sql, "args": list(args)})
 
     def sql_query(self, db_id: str, sql: str, *args) -> dict:
-        return self._do("POST", f"/apps/data/api/databases/{_esc(db_id)}/query", {"sql": sql, "args": list(args)})
+        """A read: {"columns", "types" (each column's declared type), "rows"},
+        each value as Python holds it."""
+        result = self._do("POST", f"/apps/data/api/databases/{_esc(db_id)}/query", {"sql": sql, "args": list(args)})
+        if isinstance(result, dict) and isinstance(result.get("rows"), list):
+            result["rows"] = [[_sql_value(v) for v in row] for row in result["rows"]]
+        return result
 
     def sql_transaction(self, db_id: str, statements: list[dict], unless_exists: dict | None = None) -> dict:
         """Apply statements ({"sql", "args"}) as one atomic transaction.
@@ -514,11 +633,15 @@ class LocalitasClient:
         return self._do("GET", f"/apps/vault/api/credentials/{_esc(public_id)}/secrets")
 
     def vault_create_credential(self, name: str, url: str = "", keychain_sync: bool = False, data: Optional[dict] = None) -> dict:
+        """Create a credential holding the secrets data, which are text:
+        bytes, or a str holding a lone surrogate, raise NotTextError."""
+        _credential_text(name, url, data)
         return self._do("POST", "/apps/vault/api/credentials", {
             "name": name, "url": url, "keychain_sync": keychain_sync, "data": data or {},
         })
 
     def vault_update_credential(self, public_id: str, name: str, url: str = "", keychain_sync: bool = False, data: Optional[dict] = None) -> None:
+        _credential_text(name, url, data)
         self._do("PUT", f"/apps/vault/api/credentials/{_esc(public_id)}", {
             "name": name, "url": url, "keychain_sync": keychain_sync, "data": data or {},
         })
@@ -527,7 +650,9 @@ class LocalitasClient:
         """Replace credential public_id's secret data, keeping its name and
         address: what a job writes for a token that rotates. A person needs
         write on it; a job needs both sides: its owner shares it with
-        Localitas at write, and a role opens it to the job at write."""
+        Localitas at write, and a role opens it to the job at write. The
+        secrets are text (NotTextError)."""
+        _credential_text("", "", data)
         self._do("PUT", f"/apps/vault/api/credentials/{_esc(public_id)}/secrets", {"data": data})
 
     def vault_delete_credential(self, public_id: str) -> None:
@@ -578,8 +703,8 @@ class LocalitasClient:
     # ── Cache ──────────────────────────────────────────────────
 
     def create_cache(self, name: str) -> None:
-        """Create a named in-memory cache."""
-        self._do("POST", "/apps/cache/api/caches", {"name": name})
+        """Create a named in-memory cache. Its name is text (NotTextError)."""
+        self._do("POST", "/apps/cache/api/caches", {"name": _text("a cache's name", name)})
 
     def list_caches(self) -> list[dict]:
         """List all named caches."""
@@ -632,7 +757,7 @@ class LocalitasClient:
         url = self._url(path)
         data = None
         if body is not None:
-            data = json.dumps(body).encode()
+            data = json.dumps(body, default=_json_default).encode()
 
         req = Request(url, data=data, method=method)
         bearer = self._bearer()
@@ -645,13 +770,16 @@ class LocalitasClient:
             with urlopen(req, timeout=timeout) as resp:
                 resp_body = resp.read().decode()
                 if resp_body:
-                    return json.loads(resp_body)
+                    return _json_loads(resp_body)
                 return None
         except HTTPError as e:
             raise APIError(method, path, e.code, e.read().decode()) from None
 
     def _cache_do(self, method: str, path: str, body: Any = None) -> Any:
-        """Call a cache data endpoint and return the result of core's envelope."""
+        """Call a cache data endpoint and return the result of core's envelope.
+        Every string the cache is given is text: a body holding bytes, or a
+        str with a lone surrogate, raises NotTextError before it is sent."""
+        _texts("a cache's string", body)
         resp = self._do(method, path, body)
         if not isinstance(resp, dict) or "result" not in resp:
             raise ValueError(f"{method} {path}: response has no result envelope: {resp!r}")
@@ -931,14 +1059,14 @@ class CacheRef:
 
     def get(self, key: str) -> Optional[str]:
         """Get a key's value. Returns None on miss."""
-        return self._get(f"{self._base}/keys/{_esc(key)}")
+        return self._get(f"{self._base}/keys/{_cache_key(key)}")
 
     def get_consistent(self, key: str) -> Optional[str]:
         """``get`` that sees every write committed before it, through whichever
         node it entered: a plain read answers from that node's own copy, which
         may not yet hold a write made through another node a moment ago. Use
         it where a stale value is wrong, such as a count of failed logons."""
-        return self._get(f"{self._base}/keys/{_esc(key)}?consistent=true")
+        return self._get(f"{self._base}/keys/{_cache_key(key)}?consistent=true")
 
     def _get(self, path: str) -> Optional[str]:
         try:
@@ -949,14 +1077,17 @@ class CacheRef:
             raise
 
     def set(self, key: str, value: str, ttl: int = 0) -> None:
-        """Set a key with optional TTL in seconds. TTL 0 = no expiry."""
-        self._client._cache_do("PUT", f"{self._base}/keys/{_esc(key)}", {"value": value, "ttl": ttl})
+        """Set a key with optional TTL in seconds. TTL 0 = no expiry. The
+        value is text: bytes, or a str holding a lone surrogate, raise
+        NotTextError."""
+        path = f"{self._base}/keys/{_cache_key(key)}"
+        self._client._cache_do("PUT", path, {"value": _text(f"the value of cache key {key!r}", value), "ttl": ttl})
 
     def ttl(self, key: str) -> int:
         """Remaining time-to-live in seconds: -1 if the key has no expiry, -2
         if it doesn't exist or has expired. An unknown cache raises."""
         try:
-            result = self._client._cache_do("GET", f"{self._base}/keys/{_esc(key)}")
+            result = self._client._cache_do("GET", f"{self._base}/keys/{_cache_key(key)}")
             return result.get("ttl_remaining", 0)
         except APIError as e:
             if _is_miss(e):
@@ -967,7 +1098,7 @@ class CacheRef:
         """Set or update the TTL (seconds) of an existing key. Returns False
         if the key doesn't exist; a non-positive ttl raises (400)."""
         try:
-            self._client._cache_do("POST", f"{self._base}/keys/expire/{_esc(key)}", {"ttl": ttl})
+            self._client._cache_do("POST", f"{self._base}/keys/expire/{_cache_key(key)}", {"ttl": ttl})
             return True
         except APIError as e:
             if _is_miss(e):
@@ -976,26 +1107,28 @@ class CacheRef:
 
     def get_set(self, key: str, value: str, ttl: int = 0) -> Optional[str]:
         """Atomically set a key and return its old value, or None if it had none."""
-        result = self._client._cache_do("POST", f"{self._base}/keys/getset/{_esc(key)}", {"value": value, "ttl": ttl})
+        path = f"{self._base}/keys/getset/{_cache_key(key)}"
+        result = self._client._cache_do("POST", path, {"value": _text(f"the value of cache key {key!r}", value), "ttl": ttl})
         return result.get("old_value") if result.get("had_old") else None
 
     def delete(self, key: str) -> None:
         """Delete a key."""
-        self._client._cache_do("DELETE", f"{self._base}/keys/{_esc(key)}")
+        self._client._cache_do("DELETE", f"{self._base}/keys/{_cache_key(key)}")
 
     def incr(self, key: str, delta: int = 1) -> int:
         """Atomically increment a key. Creates with delta if missing."""
-        result = self._client._cache_do("POST", f"{self._base}/keys/incr/{_esc(key)}", {"delta": delta})
+        result = self._client._cache_do("POST", f"{self._base}/keys/incr/{_cache_key(key)}", {"delta": delta})
         return result.get("value", 0)
 
     def incr_with_ttl(self, key: str, delta: int = 1, ttl: int = 60) -> int:
         """Atomic increment + set TTL only on first call. For rate limiting."""
-        result = self._client._cache_do("POST", f"{self._base}/keys/incrttl/{_esc(key)}", {"delta": delta, "ttl": ttl})
+        result = self._client._cache_do("POST", f"{self._base}/keys/incrttl/{_cache_key(key)}", {"delta": delta, "ttl": ttl})
         return result.get("value", 0)
 
     def set_nx(self, key: str, value: str, ttl: int = 0) -> bool:
         """Set only if key doesn't exist. Returns True if set. For distributed locks."""
-        result = self._client._cache_do("POST", f"{self._base}/keys/setnx/{_esc(key)}", {"value": value, "ttl": ttl})
+        path = f"{self._base}/keys/setnx/{_cache_key(key)}"
+        result = self._client._cache_do("POST", path, {"value": _text(f"the value of cache key {key!r}", value), "ttl": ttl})
         return result.get("acquired", False)
 
     def keys(self, pattern: str = "*") -> list[str]:
@@ -1705,7 +1838,9 @@ class PubSubWS:
 
     def publish(self, channel: str, value: str,
                 max_size: int = 0, max_age_seconds: int = 0):
-        """Publish a message to a channel."""
+        """Publish a message to a channel. The message is text: bytes, or a
+        str with a lone surrogate, raise NotTextError before it is sent."""
+        _texts("a message", [channel, value])
         msg: dict[str, Any] = {"action": "publish", "channel": channel, "value": value}
         if max_size > 0:
             msg["max_size"] = max_size

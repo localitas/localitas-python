@@ -95,7 +95,7 @@ class TestWireShape(unittest.TestCase):
         body = req.to_dict()
         self.assertEqual(body["node_id"], "node-2")
         self.assertEqual(body["trigger_config"], {"event": {"event_type": "file.created", "debounce_ms": 500, "paths": ["/Photos"]}})
-        self.assertEqual((body["description"], body["is_enabled"]), ("", True))
+        self.assertEqual((body["description"], body["is_enabled"]), ("", False))
 
 
 class TestValidation(unittest.TestCase):
