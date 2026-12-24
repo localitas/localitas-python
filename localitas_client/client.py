@@ -9,6 +9,7 @@ import threading
 import time
 import urllib.parse
 from collections.abc import Mapping
+from datetime import datetime, timezone
 from http.client import HTTPException
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
@@ -685,6 +686,28 @@ class LocalitasClient:
     def vault_delete_credential(self, public_id: str) -> None:
         self._do("DELETE", f"/apps/vault/api/credentials/{_esc(public_id)}")
 
+    def vault_get_credential(self, public_id: str) -> dict:
+        """Credential public_id's metadata, never its secrets."""
+        return self._do("GET", f"/apps/vault/api/credentials/{_esc(public_id)}")
+
+    def vault_regenerate_id(self, public_id: str) -> str:
+        """Give credential public_id a new public ID, the old one no longer
+        naming it, and return the new one. Its secrets are unchanged."""
+        return self._do("POST", f"/apps/vault/api/credentials/{_esc(public_id)}/regenerate-id").get("public_id", "")
+
+    def vault_list_members(self, public_id: str) -> list[dict]:
+        """The users and groups credential public_id is shared with: each
+        {"user_id" or "group_id", "permission"}."""
+        return (self._do("GET", f"/apps/vault/api/credentials/{_esc(public_id)}/members") or {}).get("members", [])
+
+    def vault_add_member(self, public_id: str, user_id: str = "", group_id: str = "", permission: str = "read") -> None:
+        """Share credential public_id with a user or a group."""
+        self._do("POST", f"/apps/vault/api/credentials/{_esc(public_id)}/members", {"user_id": user_id, "group_id": group_id, "permission": permission})
+
+    def vault_remove_member(self, public_id: str, user_id: str = "", group_id: str = "") -> None:
+        """Stop sharing credential public_id with a user or a group."""
+        self._do("DELETE", f"/apps/vault/api/credentials/{_esc(public_id)}/members", {"user_id": user_id, "group_id": group_id})
+
     # ── Metrics (TSDB) ─────────────────────────────────────────
 
     def ingest_metrics(self, metrics: list[dict]) -> int:
@@ -692,6 +715,22 @@ class LocalitasClient:
         name, value, and optionally type and tags. Returns the accepted count."""
         result = self._do("POST", "/apps/tsdb/api/ingest", {"metrics": metrics})
         return (result or {}).get("accepted", 0)
+
+    def query_metrics(self, metric: str, from_time: Optional[datetime] = None, to_time: Optional[datetime] = None,
+                      tags: Optional[dict[str, str]] = None) -> list[dict]:
+        """The points of metric from from_time to to_time (core's default:
+        the last hour), one series per tag set: each {"metric", "tags",
+        "points": [{"timestamp", "value"}]}. tags keeps the series that
+        carry every one of them; a tag value holds no comma. A naive
+        datetime is this machine's local time."""
+        query = {"metric": metric}
+        if from_time is not None:
+            query["from"] = _rfc3339(from_time)
+        if to_time is not None:
+            query["to"] = _rfc3339(to_time)
+        if tags:
+            query["tags"] = ",".join(f"{k}:{v}" for k, v in tags.items())
+        return self._do("GET", "/apps/tsdb/api/query?" + urllib.parse.urlencode(query)) or []
 
     def ingest_dogstatsd(self, lines: str) -> int:
         """Ingest DogStatsD-format metric lines (text/plain). Returns accepted count."""
@@ -979,6 +1018,10 @@ class AppRef:
 
 def _esc(s: str) -> str:
     return urllib.parse.quote(str(s), safe="")
+
+
+def _rfc3339(at: datetime) -> str:
+    return at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def _is_miss(e: APIError) -> bool:
