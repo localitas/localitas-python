@@ -708,6 +708,31 @@ class LocalitasClient:
         """Stop sharing credential public_id with a user or a group."""
         self._do("DELETE", f"/apps/vault/api/credentials/{_esc(public_id)}/members", {"user_id": user_id, "group_id": group_id})
 
+    # ── Files ──────────────────────────────────────────────────
+
+    def copy_node(self, node_id: str, parent_id: str = "", name: str = "", replace: bool = False) -> dict:
+        """Copy node node_id, a folder with what is in it, into folder
+        parent_id ("" or "root" for the root) as name: the new node, or with
+        replace the node whose content it replaced. The copy counts toward
+        the quota (507 when it does not fit); a folder is never copied into
+        itself (400); a taken name without replace is a 409."""
+        return self._do("POST", f"/apps/filesystem/api/nodes/{_esc(node_id)}/copy",
+                        {"parent_id": parent_id, "name": name, "replace": replace})
+
+    def quota(self) -> dict:
+        """The caller's storage use and quota: {"used_bytes", "quota_bytes"
+        (0 unlimited), "quota_set" (False: the default)}."""
+        return self._do("GET", "/apps/filesystem/api/quota")
+
+    def user_quota(self, user_id: str) -> dict:
+        """User user_id's storage use and quota (admin)."""
+        return self._do("GET", f"/apps/filesystem/api/users/{_esc(user_id)}/quota")
+
+    def set_user_quota(self, user_id: str, quota_bytes: Optional[int]) -> dict:
+        """Set user user_id's quota: bytes, 0 for unlimited, None for the
+        default; returns their use under it (admin)."""
+        return self._do("PUT", f"/apps/filesystem/api/users/{_esc(user_id)}/quota", {"quota_bytes": quota_bytes})
+
     # ── Metrics (TSDB) ─────────────────────────────────────────
 
     def ingest_metrics(self, metrics: list[dict]) -> int:
