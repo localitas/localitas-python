@@ -393,6 +393,14 @@ class LocalitasClient:
             "version": version, "description": description, "up_sql": up_sql, "down_sql": down_sql,
         })
 
+    def rollback_database_migration(self, db_id: str, migration_id: str) -> dict:
+        """Run migration migration_id's down SQL (its "id" as apply_migration
+        answered it) in one replicated transaction and record it rolled
+        back. One already rolled back answers its record and runs nothing;
+        one with no down SQL is a 409. Applying its version again runs its
+        up SQL again, under the same ID."""
+        return self._do("POST", f"/apps/data/api/databases/{_esc(db_id)}/migrations/{_esc(migration_id)}/rollback")
+
     # ── Tables & Rows ──────────────────────────────────────────
 
     def list_tables(self, db_id: str) -> list[dict]:
@@ -423,10 +431,16 @@ class LocalitasClient:
     def sql_exec(self, db_id: str, sql: str, *args) -> dict:
         return self._do("POST", f"/apps/data/api/databases/{_esc(db_id)}/exec", {"sql": sql, "args": list(args)})
 
-    def sql_query(self, db_id: str, sql: str, *args) -> dict:
+    def sql_query(self, db_id: str, sql: str, *args, max_staleness: Optional[float] = None) -> dict:
         """A read: {"columns", "types" (each column's declared type), "rows"},
-        each value as Python holds it."""
-        result = self._do("POST", f"/apps/data/api/databases/{_esc(db_id)}/query", {"sql": sql, "args": list(args)})
+        each value as Python holds it. max_staleness, in seconds, lets the
+        node reached answer from its own copy when that copy was confirmed
+        current within it, with no leader to ask; past it the read is a 503
+        to try again. None or 0: a linearizable read."""
+        body = {"sql": sql, "args": list(args)}
+        if max_staleness:
+            body["max_staleness"] = f"{int(round(max_staleness * 1000))}ms"
+        result = self._do("POST", f"/apps/data/api/databases/{_esc(db_id)}/query", body)
         if isinstance(result, dict) and isinstance(result.get("rows"), list):
             result["rows"] = [[_sql_value(v) for v in row] for row in result["rows"]]
         return result
