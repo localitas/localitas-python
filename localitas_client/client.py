@@ -209,6 +209,17 @@ class TransportError(URLError):
         return f"{self.method} {self.url}: {self.reason}"
 
 
+def _copy_stream(src: Any, dest: Any, chunk: int = 1 << 20) -> int:
+    """Copy src to dest a chunk at a time and answer the bytes copied."""
+    written = 0
+    while True:
+        b = src.read(chunk)
+        if not b:
+            return written
+        dest.write(b)
+        written += len(b)
+
+
 def _transport_error(method: str, url: str, e: BaseException) -> TransportError:
     """e, a call that got no HTTP answer, as the TransportError naming it."""
     if isinstance(e, URLError) and isinstance(e.reason, BaseException):
@@ -382,6 +393,72 @@ class LocalitasClient:
 
     def delete_database(self, db_id: str) -> None:
         self._do("DELETE", f"/apps/data/api/databases/{_esc(db_id)}")
+
+    def export_database(self, db_id: str, dest: Any, timeout: float = 3600) -> int:
+        """Write database db_id, whole, as a SQLite file to dest: a path,
+        written beside its name and renamed once whole, or a binary file
+        object. One point in time, the person's tables without Localitas's
+        own (its replication tables and search index), which any sqlite3
+        opens. Returns the bytes written. A system database is refused
+        (403), as is an export the node has no room to copy (507)."""
+        path = f"/apps/data/api/databases/{_esc(db_id)}/export"
+        url = self._url(path)
+        req = Request(url, method="GET")
+        bearer = self._bearer()
+        if bearer:
+            req.add_header("Authorization", f"Bearer {bearer}")
+        try:
+            with urlopen(req, timeout=timeout) as resp:
+                if isinstance(dest, (str, os.PathLike)):
+                    final = Path(dest)
+                    part = final.with_name(f".{final.name}.part")
+                    with open(part, "wb") as out:
+                        written = _copy_stream(resp, out)
+                    os.replace(part, final)
+                    return written
+                return _copy_stream(resp, dest)
+        except HTTPError as e:
+            raise APIError("GET", path, e.code, e.read().decode()) from None
+        except (HTTPException, URLError, ConnectionError, TimeoutError) as e:
+            raise _transport_error("GET", url, e) from e
+
+    def import_database(self, name: str, src: Any, timeout: float = 3600) -> dict:
+        """Make a new database named name ("" for the server's default) from
+        a SQLite file: src is a path, bytes or a binary file object. Its
+        tables, rows and rowids, sequences, indexes, views, triggers and
+        pragmas come in; nothing is kept unless all of it is. A file that is
+        not SQLite, is in WAL mode, damaged, a node's own copy or holds
+        virtual tables is refused (400); one past
+        core.apps.data.import_max_bytes is 413; no room on the node is 507."""
+        path = "/apps/data/api/databases/import"
+        if name:
+            path += "?name=" + urllib.parse.quote(name, safe="")
+        url = self._url(path)
+        opened = None
+        if isinstance(src, (str, os.PathLike)):
+            opened = open(src, "rb")
+            body, size = opened, os.fstat(opened.fileno()).st_size
+        elif isinstance(src, (bytes, bytearray, memoryview)):
+            body, size = bytes(src), len(src)
+        else:
+            body, size = src, None
+        req = Request(url, data=body, method="POST")
+        bearer = self._bearer()
+        if bearer:
+            req.add_header("Authorization", f"Bearer {bearer}")
+        req.add_header("Content-Type", "application/vnd.sqlite3")
+        if size is not None:
+            req.add_header("Content-Length", str(size))
+        try:
+            with urlopen(req, timeout=timeout) as resp:
+                return _json_loads(resp.read().decode())
+        except HTTPError as e:
+            raise APIError("POST", path, e.code, e.read().decode()) from None
+        except (OSError, HTTPException) as e:
+            raise _transport_error("POST", url, e) from e
+        finally:
+            if opened is not None:
+                opened.close()
 
     # ── Migrations ─────────────────────────────────────────────
 
