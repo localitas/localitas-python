@@ -1962,6 +1962,56 @@ class AutomationClient:
         """Get a run by ID."""
         return self._client._do("GET", f"/apps/automation/api/runs/{run_id}")
 
+    def list_runs(self, automation_id: str, limit: int = 0, offset: int = 0) -> list:
+        """The automation's newest runs, at most ``limit`` (core's default
+        when 0), after skipping ``offset``."""
+        query = {k: v for k, v in (("limit", limit), ("offset", offset)) if v > 0}
+        path = f"/apps/automation/api/automations/{_esc(automation_id)}/runs"
+        if query:
+            path += "?" + urllib.parse.urlencode(query)
+        return self._client._do("GET", path).get("runs") or []
+
+    def rerun(self, run_id: str, from_: str = "start") -> dict:
+        """Run a finished run again as its next try, from ``"start"`` or
+        ``"failed"``; a run still going raises core's 409."""
+        return self._client._do("POST", f"/apps/automation/api/runs/{_esc(run_id)}/rerun", {"from": from_})
+
+    def set_run_state(self, run_id: str, state: str, reason: str = "") -> dict:
+        """End a run still going as ``state`` (``"failed"``, to cancel it, or
+        ``"success"``): a running task ends in it (its call given up), a task
+        waiting to start is skipped, and the run's timeline records who did it
+        and why. A finished run raises core's 409."""
+        return self._client._do("POST", f"/apps/automation/api/runs/{_esc(run_id)}/state",
+                                {"state": state, "reason": reason})
+
+    def set_task_state(self, run_id: str, task: str, state: str, downstream: bool = False,
+                       upstream: bool = False, reason: str = "") -> dict:
+        """Mark ``task`` of the run ``"success"``, ``"failed"`` or ``"skipped"``,
+        with the tasks after it (``downstream``) or before it (``upstream``);
+        the run goes on from it, or, finished, moves to its new end at the same
+        try. Undoing a success while a task after it waits to start raises
+        core's 409 unless ``downstream`` marks them too."""
+        return self._client._do("POST", f"/apps/automation/api/runs/{_esc(run_id)}/tasks/{_esc(task)}/state",
+                                {"state": state, "downstream": downstream, "upstream": upstream, "reason": reason})
+
+    def clear(self, run_id: str, tasks=None, downstream: bool = False, upstream: bool = False,
+              only_failed: bool = False, past: bool = False, future: bool = False,
+              start: str = "", end: str = "", reason: str = "") -> dict:
+        """Give each task selected its next try, with its retries again: the
+        ``tasks`` named (every task when none is), with the tasks after or
+        before them, only the failed ones, in this run and, with ``past`` or
+        ``future``, in the automation's runs with an earlier or later logical
+        time (within RFC 3339 ``start`` and ``end``). Returns
+        ``{"run", "cleared", "other_runs", "truncated"}``; a task still going
+        raises core's 409."""
+        body = {"tasks": list(tasks or []), "downstream": downstream, "upstream": upstream,
+                "only_failed": only_failed, "past": past, "future": future, "reason": reason}
+        if start:
+            body["start"] = start
+        if end:
+            body["end"] = end
+        return self._client._do("POST", f"/apps/automation/api/runs/{_esc(run_id)}/clear", body)
+
     def publish_result(self, run_id: str, status: str = "completed", result: Any = None, error: str = "",
                        idempotency_key: str = ""):
         """Signal async job completion. Called from inside the background job.
