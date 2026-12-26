@@ -2235,6 +2235,27 @@ class AutomationClient:
         """Let a paused backfill's runs start again."""
         return self._client._do("POST", f"/apps/automation/api/backfills/{_esc(backfill_id)}/unpause")
 
+    def respond(self, run_id: str, task: str, chosen: list, params: Optional[dict] = None) -> dict:
+        """Answer ``task``'s approval in the run, through any node: the
+        options ``chosen`` (one unless it is multiple) and its form's
+        ``params``. Returns ``{"run_id", "task_id", "try", "output"}``, the
+        output being ``{"chosen", "params", "responded_by", "responded_at",
+        "timedout", "follow"}``. Only a user it is assigned to, or the run's
+        owner, may answer (core's 403); an answer it refuses raises its 400;
+        one already answered (the first answer wins) or no longer waiting its
+        409."""
+        body: dict = {"chosen": list(chosen)}
+        if params is not None:
+            body["params"] = params
+        return self._client._do("POST", f"/apps/automation/api/runs/{_esc(run_id)}/tasks/{_esc(task)}/respond", body)
+
+    def list_pending_approvals(self) -> list:
+        """The approvals waiting for your answer, across automations, oldest
+        first: each ``run_id``, ``task_id``, ``try``, ``automation_name``,
+        ``subject``, ``body``, ``options``, ``multiple``, ``params``,
+        ``assigned_users``, ``defaults``, ``deadline``."""
+        return self._client._do("GET", "/apps/automation/api/approvals").get("approvals") or []
+
     def publish_result(self, run_id: str, status: str = "completed", result: Any = None, error: str = "",
                        idempotency_key: str = ""):
         """Signal async job completion. Called from inside the background job.

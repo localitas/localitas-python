@@ -11,6 +11,7 @@ from .automation import (
 )
 from .automation import Branch, BranchCase, BranchCondition, Group, branch_node, COMPLETION_SKIPPED
 from .automation import WEIGHT_RULE_ABSOLUTE, WEIGHT_RULE_DOWNSTREAM, WEIGHT_RULE_UPSTREAM
+from .automation import Approval, ApprovalOption, approval_node
 from .migrator import Migrator
 from . import crypto, scope
 
@@ -43,6 +44,9 @@ __all__ = [
     "WEIGHT_RULE_ABSOLUTE",
     "WEIGHT_RULE_DOWNSTREAM",
     "WEIGHT_RULE_UPSTREAM",
+    "Approval",
+    "ApprovalOption",
+    "approval_node",
     "LocalitasClient",
     "APIError",
     "InvalidCacheKeyError",
