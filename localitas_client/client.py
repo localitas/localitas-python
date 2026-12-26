@@ -817,7 +817,9 @@ class LocalitasClient:
         upload (tus 1.0, /apps/filesystem/api/uploads): chunk_bytes a
         request, and after a part that failed (a dropped connection, a node
         restarting) from where core says the upload is, up to retries times
-        a part. Returns the file's node. conflict is what a taken name does:
+        a part; a request answered 409 while an earlier request (a dropped
+        part) still holds the upload is tried again the same way. A HEAD's
+        404 or 410 is the upload lost. Returns the file's node. conflict is what a taken name does:
         "fail" (the default, a 409), "rename" or "replace". Refusals raise
         APIError: 413 past core.apps.filesystem.upload.max_bytes, 507 past
         the quota or a full disk, 409 a taken name, 404 a folder the caller
@@ -846,6 +848,14 @@ class LocalitasClient:
             if not at.startswith(base + "/"):
                 raise ValueError(f"upload {name}: core named the upload {at!r}")
             offset, failed = 0, 0
+
+            def retry(method: str, status: Optional[int]) -> None:
+                nonlocal failed
+                failed += 1
+                if failed > retries:
+                    raise APIError(method, at, status or 0, f"the request kept failing ({failed} times)")
+                time.sleep(0.5 * failed)
+
             while True:
                 f.seek(offset)
                 part = f.read(min(chunk_bytes, size - offset))
@@ -859,19 +869,24 @@ class LocalitasClient:
                     if offset >= size:
                         return self._do("GET", f"/apps/filesystem/api/nodes/{_esc(headers.get('Localitas-Node-Id', ''))}")
                     continue
-                if status is not None and status != 409 and status < 500:
+                if status is not None and not _tus_retryable(status):
                     raise APIError("PATCH", at, status, body)
-                failed += 1
-                if failed > retries:
-                    raise APIError("PATCH", at, status or 0, f"the part kept failing ({failed} times)")
-                time.sleep(0.5 * failed)
-                try:
-                    status, headers, body = self._tus("HEAD", at, None, timeout, {})
-                except TransportError:
-                    continue
-                if status != 200:
-                    raise APIError("HEAD", at, status, "the upload is gone; start it again")
-                offset = int(headers.get("Upload-Offset", "0"))
+                retry("PATCH", status)
+                # The next part goes from where core says the upload is, read
+                # again until core tells it.
+                while True:
+                    try:
+                        status, headers, body = self._tus("HEAD", at, None, timeout, {})
+                    except TransportError:
+                        status = None
+                    if status == 200:
+                        offset = int(headers.get("Upload-Offset", "0"))
+                        break
+                    if status in (404, 410):
+                        raise APIError("HEAD", at, status, "the upload is gone; start it again")
+                    if status is not None and not _tus_retryable(status):
+                        raise APIError("HEAD", at, status, body)
+                    retry("HEAD", status)
         finally:
             if opened is not None:
                 opened.close()
@@ -1091,6 +1106,13 @@ class LocalitasClient:
 
 def _b64(s: str) -> str:
     return base64.b64encode(s.encode()).decode()
+
+
+def _tus_retryable(status: int) -> bool:
+    """Whether an upload's request answered status is tried again: 409, a
+    wrong offset or the upload still held by an earlier request that has not
+    let go (a dropped PATCH), or core failing."""
+    return status == 409 or status >= 500
 
 
 def _core_down(e: BaseException) -> bool:
