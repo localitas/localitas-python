@@ -272,7 +272,7 @@ class DAGNode:
     priority_weight: Optional[int] = None
     depends_on_past: bool = False
     trigger_rule: Optional[str] = None
-    metadata: Union[HTTPSettings, Sensor, "Branch", dict, None] = None
+    metadata: Union[HTTPSettings, Sensor, "Branch", "RunAutomation", dict, None] = None
     # retry_exponential_backoff (0, or 1 to 10) multiplies the wait before
     # each further retry, up to max_retry_delay; execution_timeout bounds
     # each try, in place of the automation's timeout.
@@ -318,7 +318,7 @@ class DAGNode:
             raise ValueError(f"{self.node_id} tears itself down")
 
     def to_dict(self) -> dict:
-        metadata = self.metadata.to_dict() if isinstance(self.metadata, (HTTPSettings, Sensor, Branch)) else self.metadata
+        metadata = self.metadata.to_dict() if isinstance(self.metadata, (HTTPSettings, Sensor, Branch, RunAutomation)) else self.metadata
         return _set(
             {"node_id": self.node_id, "node_type": self.node_type},
             execution_strategy=self.execution_strategy, dependencies=self.dependencies, retries=self.retries,
@@ -453,6 +453,103 @@ def branch_node(node_id: str, execution_strategy: str, branch: Branch, **task: A
     return DAGNode(node_id, "branch", execution_strategy, metadata=branch, **task)
 
 
+RUN_ENDS = ("completed", "failed")
+ON_PARENT_ENDS = ("terminate", "abandon")
+DEADLINE_REFERENCES = ("queued_at", "logical_time", "started_at")
+DEADLINE_NOTIFY = ("none", "flash", "pushover")
+
+
+@dataclass
+class RunAutomation:
+    """A run_automation task's settings: the automation whose run it starts
+    (``automation_id``, the same owner's), its ``conf`` (that automation's
+    params; strings may be templates, one that is a single template takes the
+    value it names), and, with ``wait``, the ends of that run that let the
+    task succeed (``allowed_states``, default completed) or fail it
+    (``failed_states``, default failed), how long it waits (``timeout``), and
+    whether that run is marked failed when the task ends first
+    (``on_parent_end`` terminate, the default) or left to go on (abandon)."""
+    automation_id: str
+    conf: Optional[dict] = None
+    wait: bool = False
+    allowed_states: Optional[list[str]] = None
+    failed_states: Optional[list[str]] = None
+    on_parent_end: Optional[str] = None
+    timeout: Optional[str] = None
+
+    def __post_init__(self):
+        _text("automation_id", self.automation_id)
+        if self.conf is not None and not isinstance(self.conf, dict):
+            raise TypeError(f"conf must be a dict (a JSON object), got {self.conf!r}")
+        _bool("wait", self.wait)
+        if not self.wait and (self.allowed_states or self.failed_states or self.on_parent_end or self.timeout):
+            raise ValueError("allowed_states, failed_states, on_parent_end and timeout are for a run_automation task that waits")
+        for name in ("allowed_states", "failed_states"):
+            states = getattr(self, name)
+            _strings(name, states)
+            for s in states or []:
+                _one_of(name, s, RUN_ENDS)
+            if states and len(set(states)) != len(states):
+                raise ValueError(f"{name} names a state twice")
+        both = set(self.allowed_states or []) & set(self.failed_states or [])
+        if both:
+            raise ValueError(f"allowed_states and failed_states both name {', '.join(sorted(both))}")
+        _one_of("on_parent_end", self.on_parent_end, ON_PARENT_ENDS)
+        _duration("timeout", self.timeout)
+
+    def to_dict(self) -> dict:
+        return _set({"automation_id": self.automation_id}, conf=self.conf, wait=self.wait or None,
+                    allowed_states=self.allowed_states, failed_states=self.failed_states,
+                    on_parent_end=self.on_parent_end, timeout=self.timeout)
+
+
+def run_automation_node(node_id: str, execution_strategy: str, run: RunAutomation, **task: Any) -> DAGNode:
+    """A run_automation task; ``task`` takes DAGNode's other fields."""
+    if not isinstance(run, RunAutomation):
+        raise TypeError(f"run must be a RunAutomation, got {run!r}")
+    return DAGNode(node_id, "run_automation", execution_strategy, metadata=run, **task)
+
+
+@dataclass
+class Deadline:
+    """When a run not finished yet is late: ``reference`` plus ``interval``
+    ("30m"). Its miss notifies at ``notify`` (flash or pushover) and starts
+    ``automation_id``; one of them at least."""
+    reference: str
+    interval: str
+    notify: Optional[str] = None
+    automation_id: Optional[str] = None
+
+    def __post_init__(self):
+        _one_of("reference", self.reference, DEADLINE_REFERENCES)
+        _text("interval", self.interval)
+        _duration("interval", self.interval)
+        _one_of("notify", self.notify, DEADLINE_NOTIFY)
+        if self.notify in (None, "none") and not self.automation_id:
+            raise ValueError("a deadline does nothing when missed: give it notify (flash or pushover) or automation_id")
+
+    def to_dict(self) -> dict:
+        return _set({"reference": self.reference, "interval": self.interval}, notify=self.notify,
+                    automation_id=self.automation_id)
+
+
+@dataclass
+class Callback:
+    """Starts ``automation_id`` when a run, or one of ``tasks``' tries, ends
+    one way (TriggerConfig's on_failure, on_success, on_retry)."""
+    automation_id: str
+    tasks: Optional[list[str]] = None
+
+    def __post_init__(self):
+        _text("automation_id", self.automation_id)
+        _strings("tasks", self.tasks)
+        if self.tasks and len(set(self.tasks)) != len(self.tasks):
+            raise ValueError("a callback names a task twice")
+
+    def to_dict(self) -> dict:
+        return _set({"automation_id": self.automation_id}, tasks=self.tasks)
+
+
 @dataclass
 class Group:
     """A task group with what its first tasks wait for, or a tooltip."""
@@ -550,6 +647,13 @@ class TriggerConfig:
     # dagrun_timeout marks a run still going that long after its start failed.
     max_active_tasks: Optional[int] = None
     dagrun_timeout: Optional[str] = None
+    # deadlines are when a run not finished yet is late; on_failure,
+    # on_success and on_retry start an automation when a run, or a task's
+    # try, ends so.
+    deadlines: Optional[list[Deadline]] = None
+    on_failure: Optional[Callback] = None
+    on_success: Optional[Callback] = None
+    on_retry: Optional[Callback] = None
 
     def __post_init__(self):
         _int("retries", self.retries, low=0)
@@ -558,6 +662,18 @@ class TriggerConfig:
         _duration("sla", self.sla)
         _int("max_active_tasks", self.max_active_tasks, low=0, high=1000)
         _duration("dagrun_timeout", self.dagrun_timeout)
+        if self.deadlines is not None:
+            if not all(isinstance(d, Deadline) for d in self.deadlines):
+                raise TypeError("deadlines must be Deadlines")
+            if len(self.deadlines) > 10:
+                raise ValueError(f"an automation has at most 10 deadlines, got {len(self.deadlines)}")
+            names = [(d.reference, d.interval) for d in self.deadlines]
+            if len(set(names)) != len(names):
+                raise ValueError("a deadline is given twice")
+        for name in ("on_failure", "on_success", "on_retry"):
+            c = getattr(self, name)
+            if c is not None and not isinstance(c, Callback):
+                raise TypeError(f"{name} must be a Callback, got {c!r}")
 
     def to_dict(self) -> dict:
         return _set(
@@ -565,6 +681,10 @@ class TriggerConfig:
             event=self.event.to_dict() if self.event else None, retries=self.retries,
             retry_delay=self.retry_delay, max_active_runs=self.max_active_runs, sla=self.sla,
             max_active_tasks=self.max_active_tasks, dagrun_timeout=self.dagrun_timeout,
+            deadlines=[d.to_dict() for d in self.deadlines] if self.deadlines else None,
+            on_failure=self.on_failure.to_dict() if self.on_failure else None,
+            on_success=self.on_success.to_dict() if self.on_success else None,
+            on_retry=self.on_retry.to_dict() if self.on_retry else None,
         )
 
 
