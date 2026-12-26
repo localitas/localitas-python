@@ -5,10 +5,11 @@ from .client import (
     default_token, is_refused, websocket_url,
 )
 from .automation import (
-    AppCall, AssetTrigger, CreateAutomationRequest, DAGConfig, DAGNode, EventTrigger, HTTPSettings, PeriodicTrigger,
-    Sensor, TriggerConfig, all_of, any_of, event_sensor, file_sensor, http_node, pubsub_sensor, sensor_node,
-    time_sensor,
+    AppCall, AssetTrigger, CreateAutomationRequest, DAGConfig, DAGNode, EventTrigger, HTTPSettings, Param,
+    PeriodicTrigger, Sensor, TriggerConfig, all_of, any_of, event_sensor, file_sensor, http_node, pubsub_sensor,
+    sensor_node, time_sensor,
 )
+from .automation import Branch, BranchCase, BranchCondition, Group, branch_node, COMPLETION_SKIPPED
 from .migrator import Migrator
 from . import crypto, scope
 
@@ -22,6 +23,7 @@ __all__ = [
     "DAGNode",
     "EventTrigger",
     "HTTPSettings",
+    "Param",
     "PeriodicTrigger",
     "Sensor",
     "TriggerConfig",
@@ -31,6 +33,12 @@ __all__ = [
     "pubsub_sensor",
     "sensor_node",
     "time_sensor",
+    "Branch",
+    "BranchCase",
+    "BranchCondition",
+    "Group",
+    "branch_node",
+    "COMPLETION_SKIPPED",
     "LocalitasClient",
     "APIError",
     "InvalidCacheKeyError",

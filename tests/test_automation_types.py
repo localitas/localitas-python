@@ -10,7 +10,7 @@ from pathlib import Path
 
 from localitas_client import LocalitasClient
 from localitas_client.automation import (
-    AppCall, CreateAutomationRequest, DAGConfig, DAGNode, EventTrigger, HTTPSettings, PeriodicTrigger, Sensor,
+    AppCall, CreateAutomationRequest, DAGConfig, DAGNode, EventTrigger, HTTPSettings, Param, PeriodicTrigger, Sensor,
     TriggerConfig, event_sensor, file_sensor, http_node, pubsub_sensor, sensor_node, time_sensor,
 )
 from tests.local_core import LocalCore
@@ -27,12 +27,18 @@ def nightly_sync() -> CreateAutomationRequest:
         is_enabled=True,
         trigger_config=TriggerConfig(
             periodic=PeriodicTrigger("0 3 * * *", timezone="Europe/Paris", catchup="all", catchup_window="48h"),
-            retries=1, retry_delay="5m", max_active_runs=2, sla="2h",
+            retries=1, retry_delay="5m", max_active_runs=2, sla="2h", max_active_tasks=3, dagrun_timeout="6h",
         ),
-        dag_config=DAGConfig("nightly-sync", "nightly-sync", description=description, nodes=[
+        dag_config=DAGConfig("nightly-sync", "nightly-sync", description=description, params={
+            "city": Param("string", default="Paris", max_length=40, description="where to sync"),
+            "days": Param("integer", default=7, minimum=1, maximum=30),
+            "mode": Param("string", default="full", enum=["full", "quick"]),
+        }, nodes=[
             http_node("fetch", "any_node",
-                      HTTPSettings(app=AppCall("weather", "/api/sync"), method="POST", deferrable=False),
-                      retries=2, retry_delay="30s", pool="net", pool_slots=2, trigger_rule="all_success"),
+                      HTTPSettings(app=AppCall("weather", "/api/sync"), method="POST", deferrable=False,
+                                   body={"city": "{{params.city}}", "days": "{{params.days}}"}),
+                      retries=2, retry_delay="30s", pool="net", pool_slots=2, trigger_rule="all_success",
+                      retry_exponential_backoff=2, max_retry_delay="10m", execution_timeout="2m"),
             sensor_node("wait_event", "any_node", event_sensor("invoice.paid", timeout="1h"),
                         dependencies=["fetch"], depends_on_past=True, trigger_rule="all_done"),
             sensor_node("wait_time", "any_node", time_sensor("15m"), dependencies=["fetch"]),
@@ -103,7 +109,7 @@ class TestValidation(unittest.TestCase):
         url = HTTPSettings(url="/x")
         cases = {
             "strategy": lambda: http_node("a", "everywhere", url),
-            "trigger rule": lambda: http_node("a", "any_node", url, trigger_rule="always"),
+            "trigger rule": lambda: http_node("a", "any_node", url, trigger_rule="most_success"),
             "retries above 10": lambda: http_node("a", "any_node", url, retries=11),
             "negative retries": lambda: http_node("a", "any_node", url, retries=-1),
             "retry delay": lambda: http_node("a", "any_node", url, retry_delay="30 sec"),

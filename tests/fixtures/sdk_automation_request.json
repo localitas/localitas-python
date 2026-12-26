@@ -13,12 +13,19 @@
     "retries": 1,
     "retry_delay": "5m",
     "max_active_runs": 2,
-    "sla": "2h"
+    "sla": "2h",
+    "max_active_tasks": 3,
+    "dagrun_timeout": "6h"
   },
   "dag_config": {
     "dag_id": "nightly-sync",
     "name": "nightly-sync",
     "description": "Sync, wait for its follow-ups, report",
+    "params": {
+      "city": {"type": "string", "default": "Paris", "max_length": 40, "description": "where to sync"},
+      "days": {"type": "integer", "default": 7, "minimum": 1, "maximum": 30},
+      "mode": {"type": "string", "default": "full", "enum": ["full", "quick"]}
+    },
     "nodes": [
       {
         "node_id": "fetch",
@@ -29,9 +36,13 @@
         "pool": "net",
         "pool_slots": 2,
         "trigger_rule": "all_success",
+        "retry_exponential_backoff": 2,
+        "max_retry_delay": "10m",
+        "execution_timeout": "2m",
         "metadata": {
           "app": {"app": "weather", "path": "/api/sync", "protocol": "http"},
           "method": "POST",
+          "body": {"city": "{{params.city}}", "days": "{{params.days}}"},
           "deferrable": false
         }
       },

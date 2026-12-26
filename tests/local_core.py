@@ -61,14 +61,19 @@ class LocalCore:
         path, _, query = h.path.partition("?")
         length = int(h.headers.get("Content-Length", 0))
         raw = h.rfile.read(length) if length else b""
-        call = Call(h.command, path, query, {k.lower(): v for k, v in h.headers.items()},
-                    json.loads(raw) if raw else None)
+        headers = {k.lower(): v for k, v in h.headers.items()}
+        # A body that is not JSON (a YAML document) is kept as its text.
+        text = "json" not in headers.get("content-type", "json")
+        call = Call(h.command, path, query, headers,
+                    (raw.decode() if text else json.loads(raw)) if raw else None)
         route = self.routes.get(f"{h.command} {path}", (404, {"error": "not found"}))
         status, body = route(call) if callable(route) else route
         self.calls.put(call)
-        data = b"" if body is None else json.dumps(body).encode()
+        # An answer given as bytes is sent as is, a YAML document.
+        content_type = "application/yaml" if isinstance(body, bytes) else "application/json"
+        data = body if isinstance(body, bytes) else (b"" if body is None else json.dumps(body).encode())
         h.send_response(status)
-        h.send_header("Content-Type", "application/json")
+        h.send_header("Content-Type", content_type)
         h.send_header("Content-Length", str(len(data)))
         h.end_headers()
         h.wfile.write(data)
