@@ -1,6 +1,7 @@
 """Localitas Python SDK — mirrors the Go client at /client/client.go."""
 
 import base64
+import email.utils
 import json
 import math
 import os
@@ -44,6 +45,9 @@ _READY_POLL_TIMEOUT = 25
 _RUN_WAIT_HOLD = 25
 _REDIAL_FIRST = 0.1
 _REDIAL_MAX = 5.0
+# How long to wait before asking a ready node again that answered 503
+# without saying how long.
+_DEFAULT_RETRY_AFTER = 1.0
 
 
 def _now() -> float:
@@ -185,12 +189,33 @@ class ConfigError(Exception):
 
 
 class APIError(Exception):
-    def __init__(self, method: str, path: str, status_code: int, body: str):
+    def __init__(self, method: str, path: str, status_code: int, body: str, retry_after: float = 0.0):
         self.method = method
         self.path = path
         self.status_code = status_code
         self.body = body
+        # How long core said to wait before asking again (its Retry-After),
+        # in seconds; 0 when it said nothing.
+        self.retry_after = retry_after
         super().__init__(f"{method} {path}: {status_code} {body}")
+
+
+def _retry_after(header: Optional[str], now: Optional[datetime] = None) -> float:
+    """A Retry-After header (RFC 9110 10.2.3), delay-seconds or an HTTP
+    date, as the seconds until it from now: 0 for none, a date past, or a
+    value that is neither."""
+    header = (header or "").strip()
+    if not header:
+        return 0.0
+    if re.fullmatch(r"-?\d+", header):
+        return float(max(int(header), 0))
+    try:
+        at = email.utils.parsedate_to_datetime(header)
+    except (TypeError, ValueError, IndexError):
+        return 0.0
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=timezone.utc)
+    return max((at - (now or datetime.now(timezone.utc))).total_seconds(), 0.0)
 
 
 class TransportError(URLError):
@@ -572,8 +597,14 @@ class LocalitasClient:
         next boot follows). Returns True once ready, False once stop is set
         (a poll in flight ends first, within core's hold). Any other
         failure, a fault no waiting mends, is raised."""
+        return self._wait_ready(phase, stop)[0]
+
+    def _wait_ready(self, phase: str, stop: "Optional[threading.Event]") -> tuple[bool, bool]:
+        """wait_ready, and whether the node was not at phase when first
+        asked."""
         stop = stop or threading.Event()
         redial = _REDIAL_FIRST
+        waited = False
         while not stop.is_set():
             try:
                 ready, phase_now, retry_after = self._ask_ready(phase)
@@ -584,17 +615,34 @@ class LocalitasClient:
                 # case with no event to wait on, so dial again after a
                 # bounded backoff.
                 if stop.wait(redial):
-                    return False
+                    return False, True
                 redial = min(2 * redial, _REDIAL_MAX)
+                waited = True
                 continue
             redial = _REDIAL_FIRST
             if ready:
-                return True
+                return True, waited
+            waited = True
             # A draining node answers at once until its HTTP stops; core says
             # when to ask again.
             if phase_now in ("draining", "stopped") and stop.wait(retry_after):
-                return False
-        return False
+                return False, True
+        return False, True
+
+    def _wait_to_ask_again(self, err: Optional[BaseException], stop: "Optional[threading.Event]") -> bool:
+        """After a call failed with err because core could not take it
+        (_not_ready), wait until it may be asked again: until the node is
+        ready (wait_ready), and, when it was ready already, for the
+        Retry-After of its 503 (its store could not take the call now: no
+        leader, a shard moving). Asking such a node again at once is refused
+        again, as fast as it can answer. False once stop is set."""
+        stop = stop or threading.Event()
+        ready, waited = self._wait_ready(PHASE_READY, stop)
+        if not ready or waited:
+            return ready
+        if not isinstance(err, APIError) or err.status_code != 503:
+            return True
+        return not stop.wait(err.retry_after if err.retry_after > 0 else _DEFAULT_RETRY_AFTER)
 
     def _ask_ready(self, phase: str) -> tuple[bool, str, float]:
         """Ask core's readiness endpoint once, held up to _READY_POLL_TIMEOUT:
@@ -1089,7 +1137,8 @@ class LocalitasClient:
             with urlopen(req, timeout=timeout) as resp:
                 resp_body = resp.read().decode()
         except HTTPError as e:
-            raise APIError(method, path, e.code, e.read().decode()) from None
+            raise APIError(method, path, e.code, e.read().decode(),
+                           _retry_after(e.headers.get("Retry-After") if e.headers else None)) from None
         except (OSError, HTTPException) as e:
             raise _transport_error(method, url, e) from e
         if resp_body:
@@ -1171,9 +1220,12 @@ class Announcement:
 
         log = logging.getLogger("localitas")
         redial = _REDIAL_FIRST
+        # The last registration's 503: a ready node's is asked again after
+        # its Retry-After.
+        refused: Optional[BaseException] = None
         while True:
             try:
-                if not self._client.wait_ready(PHASE_READY, self._stop):
+                if not self._client._wait_to_ask_again(refused, self._stop):
                     return
             except (APIError, OSError, ValueError) as e:
                 log.error("waiting for core to be ready failed; the app at %s is not announced: %s", self._url, e)
@@ -1182,7 +1234,7 @@ class Announcement:
                 if self._stop.is_set():
                     return
                 self._registering = True
-            name, err = "", None
+            name, err, refused = "", None, None
             try:
                 name = (self._client._do("POST", "/apps/ext", {"url": self._url}) or {}).get("name", "")
             except (APIError, OSError, ValueError) as e:
@@ -1209,6 +1261,7 @@ class Announcement:
                 log.error("core refused the app at %s; it is not announced: %s", self._url, err)
                 return
             log.info("core is not ready to take the app at %s; waiting for it: %s", self._url, err)
+            refused = err
 
     @property
     def name(self) -> str:
@@ -2088,9 +2141,11 @@ class AutomationClient:
         again. It depends on nothing being published: a node that records
         the run's end and dies before telling anyone still leaves the end
         committed. A core that cannot answer yet (503, or its process not
-        there) is waited for (wait_ready) and asked again. A run that does
-        not exist, or is not the caller's, raises core's APIError; the wait
-        raises TimeoutError after timeout seconds.
+        there) is waited for (wait_ready) and asked again; a ready node's
+        503 (its store cannot take the call now) after its Retry-After,
+        within the timeout. A run that does not exist, or is not the
+        caller's, raises core's APIError; the wait raises TimeoutError after
+        timeout seconds.
         """
         deadline = time.monotonic() + timeout
         while True:
@@ -2109,7 +2164,7 @@ class AutomationClient:
                 timer = threading.Timer(remaining, stop.set)
                 timer.start()
                 try:
-                    if not self._client.wait_ready(stop=stop):
+                    if not self._client._wait_to_ask_again(e, stop):
                         raise TimeoutError(f"Timeout waiting for run {run_id}") from None
                 finally:
                     timer.cancel()

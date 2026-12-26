@@ -23,12 +23,16 @@ class FakeCore:
     (or the timeout passes); one without is answered at once. Before Ready,
     POST /apps/ext is answered 503 by the door."""
 
-    def __init__(self, post_status=()):
+    def __init__(self, post_status=(), stays_ready=False):
         self.lock = threading.Lock()
         self.ready = threading.Event()
         self.asks = []
         self.posts = 0
+        self.post_at = []
         self.post_status = list(post_status)
+        # A 503 of post_status is a ready node's (its store could not take
+        # the registration now), not a restart's.
+        self.stays_ready = stays_ready
         self.events: "queue.Queue[str]" = queue.Queue()
         self.core = LocalCore({
             "GET /api/system/ready": self._ready,
@@ -57,16 +61,17 @@ class FakeCore:
     def _register(self, call):
         with self.lock:
             self.posts += 1
+            self.post_at.append(time.monotonic())
             status = self.post_status[self.posts - 1] if self.posts <= len(self.post_status) else 201
             if not self.ready.is_set():
                 status = 503
-            if status == 503:
+            if status == 503 and not self.stays_ready:
                 self.ready.clear()
         self.events.put("post")
         if status == 201:
             return 201, {"name": "app"}
         if status == 503:
-            return 503, {"error": "node not ready: serving"}
+            return 503, {"error": "node not ready: serving"}, {"Retry-After": "1"}
         if status == 502:
             return 502, {"error": "health.json: connection refused: the app does not answer health.json"}
         return status, {"error": "health.json names no app"}
@@ -124,6 +129,22 @@ class TestAnnounce(unittest.TestCase):
         self.ended(announcement)
         self.assertEqual(announcement.name, "app")
         self.assertEqual((core.post_count(), core.ask_count()), (2, 2))
+
+    def test_a_ready_nodes_503_is_asked_again_after_its_retry_after(self):
+        # A ready node that answers the registration 503 (its store could
+        # not take it now) is asked again after its Retry-After: its
+        # readiness answers ready at once, so the app used to register
+        # again at once, refused as fast as the node answered.
+        core = FakeCore(post_status=[503, 503], stays_ready=True)
+        core.ready.set()
+        announcement = self.start(core)
+        self.ended(announcement)
+        self.assertEqual(announcement.name, "app")
+        with core.lock:
+            at = list(core.post_at)
+        self.assertEqual(len(at), 3, "want two registrations refused, then one taken")
+        for i in range(1, len(at)):
+            self.assertGreaterEqual(at[i] - at[i - 1], 1.0, "registered again before the 503's Retry-After: 1")
 
     def test_app_not_answering_yet_is_asked_again_then_registers_once(self):
         core = FakeCore(post_status=[502])
