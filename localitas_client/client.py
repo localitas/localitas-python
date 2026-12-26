@@ -1069,7 +1069,8 @@ class LocalitasClient:
 
     # ── Transport ──────────────────────────────────────────────
 
-    def _do(self, method: str, path: str, body: Any = None, timeout: float = 30) -> Any:
+    def _do(self, method: str, path: str, body: Any = None, timeout: float = 30,
+            headers: Optional[dict[str, str]] = None) -> Any:
         url = self._url(path)
         data = None
         if body is not None:
@@ -1081,6 +1082,8 @@ class LocalitasClient:
             req.add_header("Authorization", f"Bearer {bearer}")
         if data is not None:
             req.add_header("Content-Type", "application/json")
+        for name, value in (headers or {}).items():
+            req.add_header(name, value)
 
         try:
             with urlopen(req, timeout=timeout) as resp:
@@ -1972,10 +1975,21 @@ class AutomationClient:
         ``localitas_client.automation``) and return the one core made."""
         return self._client._do("POST", "/apps/automation/api/automations", request.to_dict())
 
-    def trigger(self, automation_id: str) -> dict:
+    def trigger(self, automation_id: str, conf: Optional[dict] = None, idempotency_key: Optional[str] = None,
+                trigger_info: Optional[str] = None) -> dict:
         """Trigger an automation and return the run: by its ID, or, for a
-        job an app declared, by the key it was declared under."""
-        return self._client._do("POST", f"/apps/automation/api/automations/{_esc(automation_id)}/trigger")
+        job an app declared, by the key it was declared under. ``conf`` sets
+        some of its params; core checks it against them (APIError 400 naming
+        what is wrong) and the run stores the params with their defaults
+        under it, as its ``event_data``. ``idempotency_key`` names the run: the
+        same trigger sent again makes no second run and returns the run the
+        key made; the key with another conf is APIError 409."""
+        body = None
+        if conf is not None or trigger_info:
+            body = {k: v for k, v in (("trigger_info", trigger_info), ("conf", conf)) if v is not None}
+        headers = {IDEMPOTENCY_KEY_HEADER: idempotency_key} if idempotency_key else None
+        return self._client._do("POST", f"/apps/automation/api/automations/{_esc(automation_id)}/trigger", body,
+                                headers=headers)
 
     def get_run(self, run_id: str) -> dict:
         """Get a run by ID."""
