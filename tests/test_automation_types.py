@@ -109,7 +109,7 @@ class TestValidation(unittest.TestCase):
         url = HTTPSettings(url="/x")
         cases = {
             "strategy": lambda: http_node("a", "everywhere", url),
-            "trigger rule": lambda: http_node("a", "any_node", url, trigger_rule="always"),
+            "trigger rule": lambda: http_node("a", "any_node", url, trigger_rule="most_success"),
             "retries above 10": lambda: http_node("a", "any_node", url, retries=11),
             "negative retries": lambda: http_node("a", "any_node", url, retries=-1),
             "retry delay": lambda: http_node("a", "any_node", url, retry_delay="30 sec"),

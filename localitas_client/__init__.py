@@ -8,6 +8,7 @@ from .automation import (
     AppCall, CreateAutomationRequest, DAGConfig, DAGNode, EventTrigger, HTTPSettings, Param, PeriodicTrigger, Sensor,
     TriggerConfig, event_sensor, file_sensor, http_node, pubsub_sensor, sensor_node, time_sensor,
 )
+from .automation import Branch, BranchCase, BranchCondition, Group, branch_node, COMPLETION_SKIPPED
 from .migrator import Migrator
 from . import crypto, scope
 
@@ -28,6 +29,12 @@ __all__ = [
     "pubsub_sensor",
     "sensor_node",
     "time_sensor",
+    "Branch",
+    "BranchCase",
+    "BranchCondition",
+    "Group",
+    "branch_node",
+    "COMPLETION_SKIPPED",
     "LocalitasClient",
     "APIError",
     "InvalidCacheKeyError",

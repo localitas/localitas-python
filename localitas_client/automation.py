@@ -24,7 +24,13 @@ from urllib.parse import urlsplit
 from .client import _check_app_name, _check_app_path
 
 EXECUTION_STRATEGIES = ("raft_leader", "any_node", "all_nodes", "local_only")
-TRIGGER_RULES = ("all_success", "all_done", "one_success", "one_failed", "none_failed")
+TRIGGER_RULES = ("all_success", "all_failed", "all_done", "all_skipped", "one_success", "one_failed", "none_failed",
+                 "none_failed_min_one_success", "none_skipped", "always")
+BRANCH_OPS = ("==", "!=", "<", ">", "in", "exists")
+# A completion's status that skips the task the call was (complete/publish_result).
+COMPLETION_SKIPPED = "skipped"
+_GROUP_ID = re.compile(r"^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$")
+_TEMPLATE = re.compile(r"\{\{\w+(\.\w+)*\}\}")
 SENSOR_WAITS = ("event", "file", "time", "pubsub")
 CATCHUPS = ("latest", "all")
 HTTP_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")
@@ -266,13 +272,18 @@ class DAGNode:
     priority_weight: Optional[int] = None
     depends_on_past: bool = False
     trigger_rule: Optional[str] = None
-    metadata: Union[HTTPSettings, Sensor, dict, None] = None
+    metadata: Union[HTTPSettings, Sensor, "Branch", dict, None] = None
     # retry_exponential_backoff (0, or 1 to 10) multiplies the wait before
     # each further retry, up to max_retry_delay; execution_timeout bounds
     # each try, in place of the automation's timeout.
     retry_exponential_backoff: Optional[float] = None
     max_retry_delay: Optional[str] = None
     execution_timeout: Optional[str] = None
+    # Authoring: the task group it is shown in ("etl.extract"), the setups
+    # it tears down, and whether its failure fails the run.
+    group: Optional[str] = None
+    teardown_for: Optional[list[str]] = None
+    on_failure_fail_run: bool = False
 
     def __post_init__(self):
         _text("node_id", self.node_id)
@@ -292,9 +303,22 @@ class DAGNode:
         _int("priority_weight", self.priority_weight)
         _bool("depends_on_past", self.depends_on_past)
         _one_of("trigger_rule", self.trigger_rule, TRIGGER_RULES)
+        self._check_authoring()
+
+    def _check_authoring(self):
+        if self.group is not None and (not isinstance(self.group, str) or not _GROUP_ID.match(self.group)):
+            raise ValueError(f"group {self.group!r} is not a group ID: names of letters, digits, _ and -, nested with dots")
+        _strings("teardown_for", self.teardown_for)
+        _bool("on_failure_fail_run", self.on_failure_fail_run)
+        if self.on_failure_fail_run and not self.teardown_for:
+            raise ValueError("on_failure_fail_run is for a teardown (a task with teardown_for)")
+        if self.teardown_for and self.trigger_rule is not None:
+            raise ValueError("a teardown takes no trigger_rule: it runs once its upstreams are done and a setup succeeded")
+        if self.teardown_for and self.node_id in self.teardown_for:
+            raise ValueError(f"{self.node_id} tears itself down")
 
     def to_dict(self) -> dict:
-        metadata = self.metadata.to_dict() if isinstance(self.metadata, (HTTPSettings, Sensor)) else self.metadata
+        metadata = self.metadata.to_dict() if isinstance(self.metadata, (HTTPSettings, Sensor, Branch)) else self.metadata
         return _set(
             {"node_id": self.node_id, "node_type": self.node_type},
             execution_strategy=self.execution_strategy, dependencies=self.dependencies, retries=self.retries,
@@ -302,6 +326,7 @@ class DAGNode:
             priority_weight=self.priority_weight, depends_on_past=self.depends_on_past or None,
             trigger_rule=self.trigger_rule, retry_exponential_backoff=self.retry_exponential_backoff or None,
             max_retry_delay=self.max_retry_delay, execution_timeout=self.execution_timeout, metadata=metadata,
+            group=self.group, teardown_for=self.teardown_for, on_failure_fail_run=self.on_failure_fail_run or None,
         )
 
 
@@ -358,6 +383,93 @@ _PARAM_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 
 
 @dataclass
+class BranchCondition:
+    """``value`` (a template, "{{fetch.response.env}}") compared to
+    ``literal``: == and != a string, number or boolean; < and > a number; in
+    a list of them; exists takes none."""
+    value: str
+    op: str
+    literal: Any = None
+
+    def __post_init__(self):
+        if not isinstance(self.value, str) or not _TEMPLATE.search(self.value):
+            raise ValueError(f"when.value {self.value!r} names nothing to read: write a template, e.g. {{{{fetch.status}}}}")
+        _one_of("when.op", self.op, BRANCH_OPS)
+
+        def scalar(v):
+            return isinstance(v, (str, bool, int, float))
+        if self.op == "exists":
+            if self.literal is not None:
+                raise ValueError("when.op exists takes no literal")
+        elif self.op in ("==", "!="):
+            if not scalar(self.literal):
+                raise ValueError(f"when.op {self.op} needs a literal string, number or boolean")
+        elif self.op in ("<", ">"):
+            if isinstance(self.literal, bool) or not isinstance(self.literal, (int, float)):
+                raise ValueError(f"when.op {self.op} needs a literal number")
+        elif not isinstance(self.literal, list) or not self.literal or not all(scalar(v) for v in self.literal):
+            raise ValueError("when.op in needs a literal list of strings, numbers or booleans")
+
+    def to_dict(self) -> dict:
+        return _set({"value": self.value, "op": self.op}, literal=self.literal)
+
+
+@dataclass
+class BranchCase:
+    when: BranchCondition
+    follow: list[str]
+
+    def __post_init__(self):
+        if not isinstance(self.when, BranchCondition):
+            raise TypeError(f"when must be a BranchCondition, got {self.when!r}")
+        if not isinstance(self.follow, list) or not all(isinstance(v, str) and v for v in self.follow):
+            raise ValueError(f"follow must be a list of task IDs, got {self.follow!r}")
+
+    def to_dict(self) -> dict:
+        return {"when": self.when.to_dict(), "follow": list(self.follow)}
+
+
+@dataclass
+class Branch:
+    """A branch node's choice: the first case whose condition holds names
+    the tasks right after it to run; none holding, ``default`` does (none:
+    every one is skipped)."""
+    cases: list[BranchCase]
+    default: Optional[list[str]] = None
+
+    def __post_init__(self):
+        if not self.cases or not all(isinstance(c, BranchCase) for c in self.cases):
+            raise ValueError("a branch needs at least one BranchCase")
+        _strings("default", self.default)
+
+    def to_dict(self) -> dict:
+        return _set({"cases": [c.to_dict() for c in self.cases]}, default=self.default)
+
+
+def branch_node(node_id: str, execution_strategy: str, branch: Branch, **task: Any) -> DAGNode:
+    """A branch task, calling nothing; ``task`` takes DAGNode's other fields."""
+    if not isinstance(branch, Branch):
+        raise TypeError(f"branch must be a Branch, got {branch!r}")
+    return DAGNode(node_id, "branch", execution_strategy, metadata=branch, **task)
+
+
+@dataclass
+class Group:
+    """A task group with what its first tasks wait for, or a tooltip."""
+    group_id: str
+    tooltip: Optional[str] = None
+    dependencies: Optional[list[str]] = None
+
+    def __post_init__(self):
+        if not isinstance(self.group_id, str) or not _GROUP_ID.match(self.group_id):
+            raise ValueError(f"group {self.group_id!r} is not a group ID")
+        _strings("dependencies", self.dependencies)
+
+    def to_dict(self) -> dict:
+        return _set({"group_id": self.group_id}, tooltip=self.tooltip, dependencies=self.dependencies)
+
+
+@dataclass
 class DAGConfig:
     """A DAG: its nodes, and the params each run is given (a run triggered
     by hand may set them with a conf; every other run takes the defaults),
@@ -367,6 +479,7 @@ class DAGConfig:
     nodes: list[DAGNode]
     description: str = ""
     params: Optional[dict[str, Param]] = None
+    groups: Optional[list[Group]] = None
 
     def __post_init__(self):
         _text("dag_id", self.dag_id)
@@ -377,11 +490,14 @@ class DAGConfig:
                 raise ValueError(f"param {name!r}: a name is a letter or _ then letters, digits or _")
             if not isinstance(p, Param):
                 raise TypeError(f"param {name} must be a Param, got {p!r}")
+        if self.groups is not None and not all(isinstance(g, Group) for g in self.groups):
+            raise TypeError("groups must be Groups")
 
     def to_dict(self) -> dict:
         return _set({"dag_id": self.dag_id, "name": self.name}, description=self.description or None,
                     nodes=[n.to_dict() for n in self.nodes],
-                    params={k: v.to_dict() for k, v in self.params.items()} if self.params else None)
+                    params={k: v.to_dict() for k, v in self.params.items()} if self.params else None,
+                    groups=[g.to_dict() for g in self.groups] if self.groups else None)
 
 
 @dataclass
