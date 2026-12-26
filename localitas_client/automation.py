@@ -272,7 +272,7 @@ class DAGNode:
     priority_weight: Optional[int] = None
     depends_on_past: bool = False
     trigger_rule: Optional[str] = None
-    metadata: Union[HTTPSettings, Sensor, "Branch", dict, None] = None
+    metadata: Union[HTTPSettings, Sensor, "Branch", "Approval", dict, None] = None
     # retry_exponential_backoff (0, or 1 to 10) multiplies the wait before
     # each further retry, up to max_retry_delay; execution_timeout bounds
     # each try, in place of the automation's timeout.
@@ -318,7 +318,7 @@ class DAGNode:
             raise ValueError(f"{self.node_id} tears itself down")
 
     def to_dict(self) -> dict:
-        metadata = self.metadata.to_dict() if isinstance(self.metadata, (HTTPSettings, Sensor, Branch)) else self.metadata
+        metadata = self.metadata.to_dict() if isinstance(self.metadata, (HTTPSettings, Sensor, Branch, Approval)) else self.metadata
         return _set(
             {"node_id": self.node_id, "node_type": self.node_type},
             execution_strategy=self.execution_strategy, dependencies=self.dependencies, retries=self.retries,
@@ -451,6 +451,79 @@ def branch_node(node_id: str, execution_strategy: str, branch: Branch, **task: A
     if not isinstance(branch, Branch):
         raise TypeError(f"branch must be a Branch, got {branch!r}")
     return DAGNode(node_id, "branch", execution_strategy, metadata=branch, **task)
+
+
+@dataclass
+class ApprovalOption:
+    """One answer of an approval and the tasks right after it that run when
+    it is chosen (None: it names none; when any option names some, the
+    approval branches)."""
+    label: str
+    follow: Optional[list[str]] = None
+
+    def __post_init__(self):
+        _text("option label", self.label)
+        _strings("follow", self.follow)
+
+    def to_dict(self) -> dict:
+        return {"label": self.label, "follow": None if self.follow is None else list(self.follow)}
+
+
+@dataclass
+class Approval:
+    """An approval node's question (Airflow's HITLOperator): ``subject`` and
+    ``body`` (templates, as a body's), the ``options`` to choose among
+    (``multiple``: more than one), ``params`` the answer's form,
+    ``assigned_users`` the user IDs who may answer (none: the automation's
+    owner), ``response_timeout`` how long it waits (default 7 days) and
+    ``defaults`` the options it takes then (none: the task fails)."""
+    subject: str
+    options: list
+    body: Optional[str] = None
+    multiple: bool = False
+    params: Optional[dict] = None
+    assigned_users: Optional[list[str]] = None
+    response_timeout: Optional[str] = None
+    defaults: Optional[list[str]] = None
+
+    def __post_init__(self):
+        _text("subject", self.subject)
+        self.options = [ApprovalOption(o) if isinstance(o, str) else o for o in (self.options or [])]
+        if not self.options or not all(isinstance(o, ApprovalOption) for o in self.options):
+            raise ValueError("an approval needs options to choose among: labels or ApprovalOptions")
+        labels = [o.label for o in self.options]
+        if len(set(labels)) != len(labels):
+            raise ValueError(f"an approval lists an option twice: {labels!r}")
+        _bool("multiple", self.multiple)
+        _strings("assigned_users", self.assigned_users)
+        if self.assigned_users and len(set(self.assigned_users)) != len(self.assigned_users):
+            raise ValueError("an approval's assigned_users are user IDs, each once")
+        _duration("response_timeout", self.response_timeout)
+        _strings("defaults", self.defaults)
+        for d in self.defaults or []:
+            if d not in labels:
+                raise ValueError(f"approval default {d!r} is not one of its options")
+        if self.defaults and len(self.defaults) > 1 and not self.multiple:
+            raise ValueError("an approval that is not multiple takes one default")
+        for name, p in (self.params or {}).items():
+            if not isinstance(p, Param):
+                raise TypeError(f"approval param {name} must be a Param, got {p!r}")
+            if self.defaults and p.required and p.default is _NO_DEFAULT:
+                raise ValueError(f"an approval with defaults takes its params' defaults when it times out; param {name} is required and has none")
+
+    def to_dict(self) -> dict:
+        return _set({"subject": self.subject, "options": [o.to_dict() for o in self.options]}, body=self.body,
+                    multiple=self.multiple or None,
+                    params={k: v.to_dict() for k, v in self.params.items()} if self.params else None,
+                    assigned_users=self.assigned_users, response_timeout=self.response_timeout, defaults=self.defaults)
+
+
+def approval_node(node_id: str, execution_strategy: str, approval: Approval, **task: Any) -> DAGNode:
+    """An approval task, which waits, holding no node, for its users'
+    answer; ``task`` takes DAGNode's other fields."""
+    if not isinstance(approval, Approval):
+        raise TypeError(f"approval must be an Approval, got {approval!r}")
+    return DAGNode(node_id, "approval", execution_strategy, metadata=approval, **task)
 
 
 @dataclass

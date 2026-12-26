@@ -9,6 +9,7 @@ from .automation import (
     TriggerConfig, event_sensor, file_sensor, http_node, pubsub_sensor, sensor_node, time_sensor,
 )
 from .automation import Branch, BranchCase, BranchCondition, Group, branch_node, COMPLETION_SKIPPED
+from .automation import Approval, ApprovalOption, approval_node
 from .migrator import Migrator
 from . import crypto, scope
 
@@ -35,6 +36,9 @@ __all__ = [
     "Group",
     "branch_node",
     "COMPLETION_SKIPPED",
+    "Approval",
+    "ApprovalOption",
+    "approval_node",
     "LocalitasClient",
     "APIError",
     "InvalidCacheKeyError",
