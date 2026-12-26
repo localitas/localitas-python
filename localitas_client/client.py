@@ -1093,6 +1093,25 @@ class LocalitasClient:
             return _json_loads(resp_body)
         return None
 
+    def _do_text(self, method: str, path: str, text: Optional[str] = None,
+                 content_type: str = "", timeout: float = 30) -> str:
+        """Call core with a text body of ``content_type`` and return the
+        answer's body as text."""
+        url = self._url(path)
+        req = Request(url, data=None if text is None else text.encode(), method=method)
+        bearer = self._bearer()
+        if bearer:
+            req.add_header("Authorization", f"Bearer {bearer}")
+        if content_type:
+            req.add_header("Content-Type", content_type)
+        try:
+            with urlopen(req, timeout=timeout) as resp:
+                return resp.read().decode()
+        except HTTPError as e:
+            raise APIError(method, path, e.code, e.read().decode()) from None
+        except (OSError, HTTPException) as e:
+            raise _transport_error(method, url, e) from e
+
     def _cache_do(self, method: str, path: str, body: Any = None) -> Any:
         """Call a cache data endpoint and return the result of core's envelope.
         Every string the cache is given is text: a body holding bytes, or a
@@ -1996,21 +2015,57 @@ class AutomationClient:
 
     def clear(self, run_id: str, tasks=None, downstream: bool = False, upstream: bool = False,
               only_failed: bool = False, past: bool = False, future: bool = False,
-              start: str = "", end: str = "", reason: str = "") -> dict:
+              start: str = "", end: str = "", reason: str = "", run_on_latest: bool = False) -> dict:
         """Give each task selected its next try, with its retries again: the
         ``tasks`` named (every task when none is), with the tasks after or
         before them, only the failed ones, in this run and, with ``past`` or
         ``future``, in the automation's runs with an earlier or later logical
-        time (within RFC 3339 ``start`` and ``end``). Returns
-        ``{"run", "cleared", "other_runs", "truncated"}``; a task still going
-        raises core's 409."""
+        time (within RFC 3339 ``start`` and ``end``). A cleared run keeps the
+        version it ran; ``run_on_latest`` moves it onto the automation's
+        current version. Returns ``{"run", "cleared", "other_runs",
+        "truncated"}``; a task still going raises core's 409."""
         body = {"tasks": list(tasks or []), "downstream": downstream, "upstream": upstream,
-                "only_failed": only_failed, "past": past, "future": future, "reason": reason}
+                "only_failed": only_failed, "past": past, "future": future, "reason": reason,
+                "run_on_latest": run_on_latest}
         if start:
             body["start"] = start
         if end:
             body["end"] = end
         return self._client._do("POST", f"/apps/automation/api/runs/{_esc(run_id)}/clear", body)
+
+    def versions(self, automation_id: str) -> dict:
+        """The automation's versions, newest first: ``{"current", "versions":
+        [{"id", "version", "created_by", "created_at", "runs"}]}``. Each create
+        or edit that changed its DAG or trigger made the next one, and a run
+        runs the version it was created on for its whole life."""
+        return self._client._do("GET", f"/apps/automation/api/automations/{_esc(automation_id)}/versions")
+
+    def version(self, automation_id: str, version: int) -> dict:
+        """One version with its ``dag_config`` and ``trigger_config``: the
+        code its runs ran."""
+        return self._client._do("GET", f"/apps/automation/api/automations/{_esc(automation_id)}/versions/{int(version)}")
+
+    def diff_versions(self, automation_id: str, from_version: int, to_version: int) -> dict:
+        """What changed from one version to another: ``nodes_added``,
+        ``nodes_removed``, ``nodes_changed`` (each field's ``path``, ``before``,
+        ``after``), ``trigger`` and ``dag`` changes, and ``same``."""
+        return self._client._do("GET", f"/apps/automation/api/automations/{_esc(automation_id)}"
+                                       f"/versions/{int(from_version)}/diff/{int(to_version)}")
+
+    def export(self, automation_id: str, version: int = 0) -> str:
+        """The automation as a YAML document, at ``version`` (0: as it is
+        now): what ``import_`` reads."""
+        path = f"/apps/automation/api/automations/{_esc(automation_id)}/export"
+        if version:
+            path += f"?version={int(version)}"
+        return self._client._do_text("GET", path)
+
+    def import_(self, document: str) -> dict:
+        """Create your automation from a YAML document as ``export`` writes
+        it, or update yours of that name (one left unchanged gets no new
+        version); returns it at its current ``version``."""
+        return _json_loads(self._client._do_text("POST", "/apps/automation/api/automations/import",
+                                                 document, "application/yaml"))
 
     def publish_result(self, run_id: str, status: str = "completed", result: Any = None, error: str = "",
                        idempotency_key: str = ""):
