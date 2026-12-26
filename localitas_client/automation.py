@@ -37,7 +37,18 @@ HTTP_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")
 CONTENT_TYPES = ("json", "form", "raw")
 PARAM_TYPES = ("string", "integer", "number", "boolean", "array", "object")
 # The names templates read a run's context by: no node may take one.
-RESERVED_NODE_IDS = ("params", "run", "event")
+RESERVED_NODE_IDS = ("params", "run", "event", "map")
+
+# Weight rules (Airflow's): the weight a task waits for its pool with is its
+# priority_weight plus every later task's (downstream, core's default),
+# every earlier task's (upstream), or its own (absolute).
+WEIGHT_RULE_DOWNSTREAM = "downstream"
+WEIGHT_RULE_UPSTREAM = "upstream"
+WEIGHT_RULE_ABSOLUTE = "absolute"
+WEIGHT_RULES = (WEIGHT_RULE_DOWNSTREAM, WEIGHT_RULE_UPSTREAM, WEIGHT_RULE_ABSOLUTE)
+
+_OVER = re.compile(r"^\{\{(\w+)((?:\.\w+)*)\}\}$")
+_MAP_REF = re.compile(r"\{\{map\.(\w+)")
 
 _DURATION = re.compile(r"^(\d+(\.\d+)?(ns|us|µs|ms|s|m|h))+$")
 
@@ -284,6 +295,13 @@ class DAGNode:
     group: Optional[str] = None
     teardown_for: Optional[list[str]] = None
     on_failure_fail_run: bool = False
+    # Mapping (Airflow's expand()): over is one template naming a direct
+    # upstream and a path into its output, "{{fetch.response.items}}"; the
+    # task becomes one instance per item, each reading {{map.index}} and
+    # {{map.item}}. weight_rule makes its waiting weight from
+    # priority_weight (WEIGHT_RULES; core's default downstream).
+    expand_over: Optional[str] = None
+    weight_rule: Optional[str] = None
 
     def __post_init__(self):
         _text("node_id", self.node_id)
@@ -304,6 +322,28 @@ class DAGNode:
         _bool("depends_on_past", self.depends_on_past)
         _one_of("trigger_rule", self.trigger_rule, TRIGGER_RULES)
         self._check_authoring()
+        self._check_mapping()
+
+    def _check_mapping(self):
+        _one_of("weight_rule", self.weight_rule, WEIGHT_RULES)
+        meta = self.metadata.to_dict() if isinstance(self.metadata, (HTTPSettings, Sensor, Branch)) else self.metadata
+        refs = _MAP_REF.findall(repr(meta)) if meta is not None else []
+        if self.expand_over is None:
+            if refs:
+                raise ValueError(f"{self.node_id} reads {{{{map.{refs[0]}}}}} but is not mapped (expand_over)")
+            return
+        m = _OVER.match(self.expand_over) if isinstance(self.expand_over, str) else None
+        if m is None:
+            raise ValueError(f"expand_over must be one template naming an upstream and a path into its output, as {{{{fetch.items}}}}; got {self.expand_over!r}")
+        if m.group(1) not in (self.dependencies or []):
+            raise ValueError(f"expand_over reads {m.group(1)}, which is not a direct upstream of {self.node_id} (list it in its dependencies)")
+        if self.node_type in ("branch", "sensor"):
+            raise ValueError(f"a {self.node_type} cannot be mapped")
+        if self.teardown_for:
+            raise ValueError("a teardown cannot be mapped")
+        for r in refs:
+            if r not in ("index", "item"):
+                raise ValueError(f"{{{{map.{r}}}}} is no map field; a mapped task reads {{{{map.index}}}} and {{{{map.item}}}}")
 
     def _check_authoring(self):
         if self.group is not None and (not isinstance(self.group, str) or not _GROUP_ID.match(self.group)):
@@ -327,6 +367,7 @@ class DAGNode:
             trigger_rule=self.trigger_rule, retry_exponential_backoff=self.retry_exponential_backoff or None,
             max_retry_delay=self.max_retry_delay, execution_timeout=self.execution_timeout, metadata=metadata,
             group=self.group, teardown_for=self.teardown_for, on_failure_fail_run=self.on_failure_fail_run or None,
+            expand={"over": self.expand_over} if self.expand_over is not None else None, weight_rule=self.weight_rule,
         )
 
 
