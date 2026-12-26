@@ -1355,6 +1355,13 @@ def _esc(s: str) -> str:
     return urllib.parse.quote(str(s), safe="")
 
 
+def _map_index(i) -> int:
+    """A mapped task instance's index: an int from 0."""
+    if not isinstance(i, int) or isinstance(i, bool) or i < 0:
+        raise ValueError(f"map_index must be an instance's index from 0, got {i!r}")
+    return i
+
+
 def _rfc3339(at: datetime) -> str:
     return at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
@@ -2086,18 +2093,22 @@ class AutomationClient:
                                 {"state": state, "reason": reason})
 
     def set_task_state(self, run_id: str, task: str, state: str, downstream: bool = False,
-                       upstream: bool = False, reason: str = "") -> dict:
+                       upstream: bool = False, reason: str = "", map_index: Optional[int] = None) -> dict:
         """Mark ``task`` of the run ``"success"``, ``"failed"`` or ``"skipped"``,
         with the tasks after it (``downstream``) or before it (``upstream``);
         the run goes on from it, or, finished, moves to its new end at the same
         try. Undoing a success while a task after it waits to start raises
-        core's 409 unless ``downstream`` marks them too."""
-        return self._client._do("POST", f"/apps/automation/api/runs/{_esc(run_id)}/tasks/{_esc(task)}/state",
-                                {"state": state, "downstream": downstream, "upstream": upstream, "reason": reason})
+        core's 409 unless ``downstream`` marks them too. A mapped task's mark
+        is each instance's, or with ``map_index`` the one instance's."""
+        body = {"state": state, "downstream": downstream, "upstream": upstream, "reason": reason}
+        if map_index is not None:
+            body["map_index"] = _map_index(map_index)
+        return self._client._do("POST", f"/apps/automation/api/runs/{_esc(run_id)}/tasks/{_esc(task)}/state", body)
 
     def clear(self, run_id: str, tasks=None, downstream: bool = False, upstream: bool = False,
               only_failed: bool = False, past: bool = False, future: bool = False,
-              start: str = "", end: str = "", reason: str = "", run_on_latest: bool = False) -> dict:
+              start: str = "", end: str = "", reason: str = "", run_on_latest: bool = False,
+              map_index: Optional[int] = None) -> dict:
         """Give each task selected its next try, with its retries again: the
         ``tasks`` named (every task when none is), with the tasks after or
         before them, only the failed ones, in this run and, with ``past`` or
@@ -2113,7 +2124,51 @@ class AutomationClient:
             body["start"] = start
         if end:
             body["end"] = end
+        if map_index is not None:
+            # One instance of the one mapped task named.
+            body["map_index"] = _map_index(map_index)
         return self._client._do("POST", f"/apps/automation/api/runs/{_esc(run_id)}/clear", body)
+
+    def list_assets(self) -> list:
+        """The caller's assets: data automations run on (Airflow's assets)."""
+        return self._client._do("GET", "/apps/automation/api/assets").get("assets", [])
+
+    def create_asset(self, name: str, uri: str = "", kind: str = "", ref_id: str = "") -> dict:
+        """Make an asset: ``kind`` "data" (the default), or "file"/"folder"
+        with ``ref_id`` the managed file's or folder's ID, whose writes
+        update it. A name the caller has raises core's 409."""
+        body = {"name": name}
+        for key, value in (("uri", uri), ("kind", kind), ("ref_id", ref_id)):
+            if value:
+                body[key] = value
+        return self._client._do("POST", "/apps/automation/api/assets", body)
+
+    def get_asset(self, asset_id: str) -> dict:
+        """The caller's asset with its ``producers`` and ``consumers``."""
+        return self._client._do("GET", f"/apps/automation/api/assets/{_esc(asset_id)}")
+
+    def delete_asset(self, asset_id: str) -> None:
+        """Delete the asset and its events; one an automation names raises
+        core's 409."""
+        self._client._do("DELETE", f"/apps/automation/api/assets/{_esc(asset_id)}")
+
+    def emit_asset_event(self, asset_id: str, data: Optional[dict] = None, idempotency_key: str = "") -> dict:
+        """Record an update of the asset with ``data`` (a JSON object), keyed
+        by ``idempotency_key`` when given: the same key again returns the
+        event it made, the key with other data raises core's 409.
+        Automations on the asset run on it."""
+        headers = {"Idempotency-Key": idempotency_key} if idempotency_key else None
+        body = {"data": data} if data is not None else {}
+        return self._client._do("POST", f"/apps/automation/api/assets/{_esc(asset_id)}/events", body, headers=headers)
+
+    def list_asset_events(self, asset_id: str, before: int = 0, limit: int = 0) -> list:
+        """The asset's events, newest first: at most ``limit`` (core's default
+        when 0), before the event ``before`` (from the newest when 0)."""
+        query = {k: v for k, v in (("before", before), ("limit", limit)) if v > 0}
+        path = f"/apps/automation/api/assets/{_esc(asset_id)}/events"
+        if query:
+            path += "?" + urllib.parse.urlencode(query)
+        return self._client._do("GET", path).get("events", [])
 
     def versions(self, automation_id: str) -> dict:
         """The automation's versions, newest first: ``{"current", "versions":
@@ -2215,6 +2270,27 @@ class AutomationClient:
     def webhook(self, automation_id: str) -> dict:
         """The webhook: ``enabled`` and its ``url``; never the secret."""
         return self._client._do("GET", f"/apps/automation/api/automations/{_esc(automation_id)}/webhook")
+
+    def respond(self, run_id: str, task: str, chosen: list, params: Optional[dict] = None) -> dict:
+        """Answer ``task``'s approval in the run, through any node: the
+        options ``chosen`` (one unless it is multiple) and its form's
+        ``params``. Returns ``{"run_id", "task_id", "try", "output"}``, the
+        output being ``{"chosen", "params", "responded_by", "responded_at",
+        "timedout", "follow"}``. Only a user it is assigned to, or the run's
+        owner, may answer (core's 403); an answer it refuses raises its 400;
+        one already answered (the first answer wins) or no longer waiting its
+        409."""
+        body: dict = {"chosen": list(chosen)}
+        if params is not None:
+            body["params"] = params
+        return self._client._do("POST", f"/apps/automation/api/runs/{_esc(run_id)}/tasks/{_esc(task)}/respond", body)
+
+    def list_pending_approvals(self) -> list:
+        """The approvals waiting for your answer, across automations, oldest
+        first: each ``run_id``, ``task_id``, ``try``, ``automation_name``,
+        ``subject``, ``body``, ``options``, ``multiple``, ``params``,
+        ``assigned_users``, ``defaults``, ``deadline``."""
+        return self._client._do("GET", "/apps/automation/api/approvals").get("approvals") or []
 
     def publish_result(self, run_id: str, status: str = "completed", result: Any = None, error: str = "",
                        idempotency_key: str = ""):
