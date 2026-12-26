@@ -5,14 +5,18 @@ from .client import (
     default_token, is_refused, websocket_url,
 )
 from .automation import (
-    AppCall, CreateAutomationRequest, DAGConfig, DAGNode, EventTrigger, HTTPSettings, PeriodicTrigger, Sensor,
-    TriggerConfig, event_sensor, file_sensor, http_node, pubsub_sensor, sensor_node, time_sensor,
+    AppCall, AssetTrigger, CreateAutomationRequest, DAGConfig, DAGNode, EventTrigger, HTTPSettings, PeriodicTrigger,
+    Sensor, TriggerConfig, all_of, any_of, event_sensor, file_sensor, http_node, pubsub_sensor, sensor_node,
+    time_sensor,
 )
 from .migrator import Migrator
 from . import crypto, scope
 
 __all__ = [
     "AppCall",
+    "AssetTrigger",
+    "all_of",
+    "any_of",
     "CreateAutomationRequest",
     "DAGConfig",
     "DAGNode",

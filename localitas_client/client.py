@@ -1069,7 +1069,8 @@ class LocalitasClient:
 
     # ── Transport ──────────────────────────────────────────────
 
-    def _do(self, method: str, path: str, body: Any = None, timeout: float = 30) -> Any:
+    def _do(self, method: str, path: str, body: Any = None, timeout: float = 30,
+            headers: Optional[dict] = None) -> Any:
         url = self._url(path)
         data = None
         if body is not None:
@@ -1081,6 +1082,8 @@ class LocalitasClient:
             req.add_header("Authorization", f"Bearer {bearer}")
         if data is not None:
             req.add_header("Content-Type", "application/json")
+        for name, value in (headers or {}).items():
+            req.add_header(name, value)
 
         try:
             with urlopen(req, timeout=timeout) as resp:
@@ -2011,6 +2014,47 @@ class AutomationClient:
         if end:
             body["end"] = end
         return self._client._do("POST", f"/apps/automation/api/runs/{_esc(run_id)}/clear", body)
+
+    def list_assets(self) -> list:
+        """The caller's assets: data automations run on (Airflow's assets)."""
+        return self._client._do("GET", "/apps/automation/api/assets").get("assets", [])
+
+    def create_asset(self, name: str, uri: str = "", kind: str = "", ref_id: str = "") -> dict:
+        """Make an asset: ``kind`` "data" (the default), or "file"/"folder"
+        with ``ref_id`` the managed file's or folder's ID, whose writes
+        update it. A name the caller has raises core's 409."""
+        body = {"name": name}
+        for key, value in (("uri", uri), ("kind", kind), ("ref_id", ref_id)):
+            if value:
+                body[key] = value
+        return self._client._do("POST", "/apps/automation/api/assets", body)
+
+    def get_asset(self, asset_id: str) -> dict:
+        """The caller's asset with its ``producers`` and ``consumers``."""
+        return self._client._do("GET", f"/apps/automation/api/assets/{_esc(asset_id)}")
+
+    def delete_asset(self, asset_id: str) -> None:
+        """Delete the asset and its events; one an automation names raises
+        core's 409."""
+        self._client._do("DELETE", f"/apps/automation/api/assets/{_esc(asset_id)}")
+
+    def emit_asset_event(self, asset_id: str, data: Optional[dict] = None, idempotency_key: str = "") -> dict:
+        """Record an update of the asset with ``data`` (a JSON object), keyed
+        by ``idempotency_key`` when given: the same key again returns the
+        event it made, the key with other data raises core's 409.
+        Automations on the asset run on it."""
+        headers = {"Idempotency-Key": idempotency_key} if idempotency_key else None
+        body = {"data": data} if data is not None else {}
+        return self._client._do("POST", f"/apps/automation/api/assets/{_esc(asset_id)}/events", body, headers=headers)
+
+    def list_asset_events(self, asset_id: str, before: int = 0, limit: int = 0) -> list:
+        """The asset's events, newest first: at most ``limit`` (core's default
+        when 0), before the event ``before`` (from the newest when 0)."""
+        query = {k: v for k, v in (("before", before), ("limit", limit)) if v > 0}
+        path = f"/apps/automation/api/assets/{_esc(asset_id)}/events"
+        if query:
+            path += "?" + urllib.parse.urlencode(query)
+        return self._client._do("GET", path).get("events", [])
 
     def publish_result(self, run_id: str, status: str = "completed", result: Any = None, error: str = "",
                        idempotency_key: str = ""):

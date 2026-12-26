@@ -264,12 +264,15 @@ class DAGNode:
     depends_on_past: bool = False
     trigger_rule: Optional[str] = None
     metadata: Union[HTTPSettings, Sensor, dict, None] = None
+    # The assets (by ID) the task updates when it succeeds.
+    outlets: Optional[list[str]] = None
 
     def __post_init__(self):
         _text("node_id", self.node_id)
         _text("node_type", self.node_type)
         _one_of("execution_strategy", self.execution_strategy, EXECUTION_STRATEGIES)
         _strings("dependencies", self.dependencies)
+        _strings("outlets", self.outlets)
         _int("retries", self.retries, low=0, high=10)
         _duration("retry_delay", self.retry_delay)
         _int("pool_slots", self.pool_slots, low=1)
@@ -284,7 +287,7 @@ class DAGNode:
             execution_strategy=self.execution_strategy, dependencies=self.dependencies, retries=self.retries,
             retry_delay=self.retry_delay, pool=self.pool, pool_slots=self.pool_slots,
             priority_weight=self.priority_weight, depends_on_past=self.depends_on_past or None,
-            trigger_rule=self.trigger_rule, metadata=metadata,
+            trigger_rule=self.trigger_rule, outlets=self.outlets, metadata=metadata,
         )
 
 
@@ -357,10 +360,59 @@ class EventTrigger:
                     timeout_minutes=self.timeout_minutes, paths=self.paths)
 
 
+def _asset_condition(name: str, c: Any) -> None:
+    """An asset condition: an asset ID, or {"all": [...]} or {"any": [...]}
+    of conditions."""
+    if isinstance(c, str):
+        _text(name, c)
+        return
+    if not isinstance(c, dict) or len(c) != 1 or next(iter(c)) not in ("all", "any"):
+        raise ValueError(f"{name} must be an asset ID or {{\"all\"|\"any\": [...]}}, got {c!r}")
+    items = next(iter(c.values()))
+    if not isinstance(items, list) or not items:
+        raise ValueError(f"{name} must list its conditions")
+    for i, sub in enumerate(items):
+        _asset_condition(f"{name}[{i}]", sub)
+
+
+def all_of(*conditions: Any) -> dict:
+    """Every one of conditions (asset IDs or all_of/any_of) holds."""
+    return {"all": list(conditions)}
+
+
+def any_of(*conditions: Any) -> dict:
+    """One of conditions (asset IDs or all_of/any_of) holds."""
+    return {"any": list(conditions)}
+
+
+@dataclass
+class AssetTrigger:
+    """trigger_type "asset": run once ``all`` of the conditions hold (every
+    asset updated since the last run) or ``any`` does; a condition is an
+    asset ID or all_of/any_of. ``batch`` says whether a run takes every
+    pending event (True) or each event runs once (False); unset, a run per
+    event when one asset updated alone is enough, else batched."""
+    all: Optional[list] = None
+    any: Optional[list] = None
+    batch: Optional[bool] = None
+
+    def __post_init__(self):
+        if bool(self.all) == bool(self.any):
+            raise ValueError("an asset trigger takes all or any, one of them, non-empty")
+        for name in ("all", "any"):
+            for i, c in enumerate(getattr(self, name) or []):
+                _asset_condition(f"{name}[{i}]", c)
+        _bool("batch", self.batch)
+
+    def to_dict(self) -> dict:
+        return _set({}, all=self.all or None, any=self.any or None, batch=self.batch)
+
+
 @dataclass
 class TriggerConfig:
     periodic: Optional[PeriodicTrigger] = None
     event: Optional[EventTrigger] = None
+    asset: Optional[AssetTrigger] = None
     retries: Optional[int] = None
     retry_delay: Optional[str] = None
     max_active_runs: Optional[int] = None
@@ -375,7 +427,8 @@ class TriggerConfig:
     def to_dict(self) -> dict:
         return _set(
             {}, periodic=self.periodic.to_dict() if self.periodic else None,
-            event=self.event.to_dict() if self.event else None, retries=self.retries,
+            event=self.event.to_dict() if self.event else None,
+            asset=self.asset.to_dict() if self.asset else None, retries=self.retries,
             retry_delay=self.retry_delay, max_active_runs=self.max_active_runs, sla=self.sla,
         )
 
