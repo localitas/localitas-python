@@ -810,6 +810,92 @@ class LocalitasClient:
         return self._do("POST", f"/apps/filesystem/api/nodes/{_esc(node_id)}/copy",
                         {"parent_id": parent_id, "name": name, "replace": replace})
 
+    def upload_file(self, parent_id: str, name: str, src: Any, conflict: str = "",
+                    chunk_bytes: int = 8 << 20, retries: int = 5, timeout: float = 300) -> dict:
+        """Upload src (a path, bytes, or a seekable binary file object) into
+        folder parent_id ("root" for the root) as name, as a resumable
+        upload (tus 1.0, /apps/filesystem/api/uploads): chunk_bytes a
+        request, and after a part that failed (a dropped connection, a node
+        restarting) from where core says the upload is, up to retries times
+        a part. Returns the file's node. conflict is what a taken name does:
+        "fail" (the default, a 409), "rename" or "replace". Refusals raise
+        APIError: 413 past core.apps.filesystem.upload.max_bytes, 507 past
+        the quota or a full disk, 409 a taken name, 404 a folder the caller
+        cannot see or an upload whose node is gone."""
+        opened = None
+        if isinstance(src, (str, os.PathLike)):
+            opened = open(src, "rb")
+            f = opened
+        elif isinstance(src, (bytes, bytearray, memoryview)):
+            import io
+            f = io.BytesIO(bytes(src))
+        else:
+            f = src
+        try:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            meta = [f"parent_id {_b64(parent_id)}", f"name {_b64(name)}"]
+            if conflict:
+                meta.append(f"conflict {_b64(conflict)}")
+            base = "/apps/filesystem/api/uploads"
+            status, headers, body = self._tus("POST", base, None, timeout,
+                                              {"Upload-Length": str(size), "Upload-Metadata": ",".join(meta)})
+            if status != 201:
+                raise APIError("POST", base, status, body)
+            at = headers.get("Location", "")
+            if not at.startswith(base + "/"):
+                raise ValueError(f"upload {name}: core named the upload {at!r}")
+            offset, failed = 0, 0
+            while True:
+                f.seek(offset)
+                part = f.read(min(chunk_bytes, size - offset))
+                try:
+                    status, headers, body = self._tus("PATCH", at, part, timeout, {
+                        "Content-Type": "application/offset+octet-stream", "Upload-Offset": str(offset)})
+                except TransportError:
+                    status = None
+                if status == 204:
+                    offset, failed = int(headers.get("Upload-Offset", "0")), 0
+                    if offset >= size:
+                        return self._do("GET", f"/apps/filesystem/api/nodes/{_esc(headers.get('Localitas-Node-Id', ''))}")
+                    continue
+                if status is not None and status != 409 and status < 500:
+                    raise APIError("PATCH", at, status, body)
+                failed += 1
+                if failed > retries:
+                    raise APIError("PATCH", at, status or 0, f"the part kept failing ({failed} times)")
+                time.sleep(0.5 * failed)
+                try:
+                    status, headers, body = self._tus("HEAD", at, None, timeout, {})
+                except TransportError:
+                    continue
+                if status != 200:
+                    raise APIError("HEAD", at, status, "the upload is gone; start it again")
+                offset = int(headers.get("Upload-Offset", "0"))
+        finally:
+            if opened is not None:
+                opened.close()
+
+    def _tus(self, method: str, path: str, data: Optional[bytes], timeout: float,
+             headers: dict) -> tuple[int, dict, str]:
+        """One tus request: its status, headers and body, an HTTP error
+        included; no answer at all raises TransportError."""
+        url = self._url(path)
+        req = Request(url, data=data, method=method)
+        bearer = self._bearer()
+        if bearer:
+            req.add_header("Authorization", f"Bearer {bearer}")
+        req.add_header("Tus-Resumable", "1.0.0")
+        for k, v in headers.items():
+            req.add_header(k, v)
+        try:
+            with urlopen(req, timeout=timeout) as resp:
+                return resp.status, dict(resp.headers), resp.read().decode()
+        except HTTPError as e:
+            return e.code, dict(e.headers), e.read().decode()
+        except (OSError, HTTPException) as e:
+            raise _transport_error(method, url, e) from e
+
     def quota(self) -> dict:
         """The caller's storage use and quota: {"used_bytes", "quota_bytes"
         (0 unlimited), "quota_set" (False: the default)}."""
@@ -971,6 +1057,10 @@ class LocalitasClient:
         if not isinstance(resp, dict) or "result" not in resp:
             raise ValueError(f"{method} {path}: response has no result envelope: {resp!r}")
         return resp["result"]
+
+
+def _b64(s: str) -> str:
+    return base64.b64encode(s.encode()).decode()
 
 
 def _core_down(e: BaseException) -> bool:
