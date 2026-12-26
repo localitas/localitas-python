@@ -2,6 +2,8 @@
 
 import base64
 import email.utils
+import hashlib
+import hmac
 import json
 import math
 import os
@@ -1996,6 +1998,19 @@ class PubSubRef:
 
 IDEMPOTENCY_KEY_HEADER = "Idempotency-Key"
 
+# WEBHOOK_SIGNATURE_HEADER carries an automation webhook request's signature.
+WEBHOOK_SIGNATURE_HEADER = "Localitas-Signature"
+
+
+def sign_webhook(secret: str, body: bytes, at: Optional[float] = None) -> str:
+    """The Localitas-Signature header value of ``body`` (the exact bytes
+    sent) at ``at`` (unix seconds, now by default) with the webhook's
+    ``secret``: ``t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<body>">``.
+    The request needs no token."""
+    t = str(int(time.time() if at is None else at))
+    mac = hmac.new(secret.encode(), t.encode() + b"." + body, hashlib.sha256)
+    return f"t={t},v1={mac.hexdigest()}"
+
 
 def _header(headers, name: str) -> str:
     value = headers.get(name)
@@ -2179,6 +2194,27 @@ class AutomationClient:
     def unpause_backfill(self, backfill_id: str) -> dict:
         """Let a paused backfill's runs start again."""
         return self._client._do("POST", f"/apps/automation/api/backfills/{_esc(backfill_id)}/unpause")
+
+    def enable_webhook(self, automation_id: str) -> dict:
+        """Turn the automation's webhook on (yours, with write scope):
+        returns its ``url`` and ``secret``, shown this once. One already on
+        raises core's 409: rotate it."""
+        return self._client._do("POST", f"/apps/automation/api/automations/{_esc(automation_id)}/webhook")
+
+    def rotate_webhook(self, automation_id: str) -> dict:
+        """Give the webhook a new ``secret``, shown this once; requests
+        signed with the old one are refused from now on. One that is off
+        raises core's 409."""
+        return self._client._do("POST", f"/apps/automation/api/automations/{_esc(automation_id)}/webhook/rotate")
+
+    def disable_webhook(self, automation_id: str) -> None:
+        """Turn the webhook off: its secret is deleted and every request to
+        its url is refused."""
+        self._client._do("DELETE", f"/apps/automation/api/automations/{_esc(automation_id)}/webhook")
+
+    def webhook(self, automation_id: str) -> dict:
+        """The webhook: ``enabled`` and its ``url``; never the secret."""
+        return self._client._do("GET", f"/apps/automation/api/automations/{_esc(automation_id)}/webhook")
 
     def publish_result(self, run_id: str, status: str = "completed", result: Any = None, error: str = "",
                        idempotency_key: str = ""):
