@@ -1,6 +1,7 @@
 """A real local HTTP server standing in for core in unit tests: it records
 every call (method, path, headers, JSON body) and answers each "METHOD /path"
-route with a status and a JSON body, or with a function of the call."""
+route with a status and a JSON body (and, optionally, headers), or with a
+function of the call."""
 
 import json
 import queue
@@ -19,7 +20,7 @@ class Call:
     body: Any
 
 
-Reply = tuple[int, Any]
+Reply = Union[tuple[int, Any], tuple[int, Any, dict]]
 Route = Union[Reply, Callable[[Call], Reply]]
 
 
@@ -67,12 +68,16 @@ class LocalCore:
         call = Call(h.command, path, query, headers,
                     (raw.decode() if text else json.loads(raw)) if raw else None)
         route = self.routes.get(f"{h.command} {path}", (404, {"error": "not found"}))
-        status, body = route(call) if callable(route) else route
+        reply = route(call) if callable(route) else route
+        status, body = reply[0], reply[1]
+        headers = reply[2] if len(reply) > 2 else {}
         self.calls.put(call)
         # An answer given as bytes is sent as is, a YAML document.
         content_type = "application/yaml" if isinstance(body, bytes) else "application/json"
         data = body if isinstance(body, bytes) else (b"" if body is None else json.dumps(body).encode())
         h.send_response(status)
+        for name, value in headers.items():
+            h.send_header(name, value)
         h.send_header("Content-Type", content_type)
         h.send_header("Content-Length", str(len(data)))
         h.end_headers()
