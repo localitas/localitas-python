@@ -810,6 +810,25 @@ class LocalitasClient:
         return self._do("POST", f"/apps/filesystem/api/nodes/{_esc(node_id)}/copy",
                         {"parent_id": parent_id, "name": name, "replace": replace})
 
+    def share_items(self, item_ids: list[str], level: str, user_id: str = "", group_id: str = "",
+                    notify: bool = True) -> int:
+        """Share every item of item_ids with user_id or group_id (one of
+        them) at level ("read", "write" or "admin"), all or nothing: one the
+        caller may not manage refuses them all (403, naming it), as do the
+        grantee's own item or one in the trash (400). notify tells the
+        people a share is newly made with. Returns how many were shared."""
+        body = {"item_ids": item_ids, "level": level, "notify": notify}
+        if user_id:
+            body["user_id"] = user_id
+        if group_id:
+            body["group_id"] = group_id
+        return (self._do("POST", "/apps/filesystem/api/shares", body) or {}).get("shared", 0)
+
+    def group_member_ids(self, group_id: str) -> list[str]:
+        """The ID of every user in group group_id, those of the groups it
+        holds too, however deep."""
+        return (self._do("GET", f"/api/groups/{_esc(group_id)}/members") or {}).get("user_ids", [])
+
     def quota(self) -> dict:
         """The caller's storage use and quota: {"used_bytes", "quota_bytes"
         (0 unlimited), "quota_set" (False: the default)}."""

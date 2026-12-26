@@ -84,3 +84,24 @@ class TestQuota(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestShareItems(unittest.TestCase):
+    def test_items_are_shared_together_or_not_at_all(self):
+        stamp = time.time_ns()
+        alice = LocalitasClient(NODE2_URL).with_token(INTEG_TOKEN)
+        a = upload(NODE1_URL, INTEG_TOKEN, f"sdk-py-share-a-{stamp}.txt", b"a")
+        b = upload(NODE1_URL, INTEG_TOKEN, f"sdk-py-share-b-{stamp}.txt", b"b")
+        self.assertEqual(alice.share_items([a["id"], b["id"]], "read", user_id=BOB_ID), 2)
+        self.assertEqual(content(NODE1_URL, BOB_TOKEN, b["id"]), b"b")
+        c = upload(NODE1_URL, INTEG_TOKEN, f"sdk-py-share-c-{stamp}.txt", b"c")
+        bobs = upload(NODE1_URL, BOB_TOKEN, f"sdk-py-share-bobs-{stamp}.txt", b"bob's")
+        with self.assertRaises(APIError) as refused:
+            alice.share_items([c["id"], bobs["id"]], "read", user_id=BOB_ID)
+        self.assertTrue(400 <= refused.exception.status_code < 500)
+        with self.assertRaises(Exception):
+            content(NODE1_URL, BOB_TOKEN, c["id"])
+
+    def test_a_nested_groups_members_are_listed_whole(self):
+        ids = LocalitasClient(NODE1_URL).with_token(INTEG_TOKEN).group_member_ids("01KCN0000000000000000000V5")
+        self.assertEqual(sorted(ids), ["01KCN0000000000000000000A1", "01KCN0000000000000000000B2", "01KCN0000000000000000000C3"])
