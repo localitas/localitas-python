@@ -29,6 +29,9 @@ SENSOR_WAITS = ("event", "file", "time", "pubsub")
 CATCHUPS = ("latest", "all")
 HTTP_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")
 CONTENT_TYPES = ("json", "form", "raw")
+PARAM_TYPES = ("string", "integer", "number", "boolean", "array", "object")
+# The names templates read a run's context by: no node may take one.
+RESERVED_NODE_IDS = ("params", "run", "event")
 
 _DURATION = re.compile(r"^(\d+(\.\d+)?(ns|us|µs|ms|s|m|h))+$")
 
@@ -264,10 +267,23 @@ class DAGNode:
     depends_on_past: bool = False
     trigger_rule: Optional[str] = None
     metadata: Union[HTTPSettings, Sensor, dict, None] = None
+    # retry_exponential_backoff (0, or 1 to 10) multiplies the wait before
+    # each further retry, up to max_retry_delay; execution_timeout bounds
+    # each try, in place of the automation's timeout.
+    retry_exponential_backoff: Optional[float] = None
+    max_retry_delay: Optional[str] = None
+    execution_timeout: Optional[str] = None
 
     def __post_init__(self):
         _text("node_id", self.node_id)
+        if self.node_id in RESERVED_NODE_IDS:
+            raise ValueError(f"node_id {self.node_id!r} is reserved: templates read the run's {self.node_id} as {{{{{self.node_id}.<name>}}}}")
         _text("node_type", self.node_type)
+        b = self.retry_exponential_backoff
+        if b is not None and (not isinstance(b, (int, float)) or isinstance(b, bool) or (b != 0 and not 1 <= b <= 10)):
+            raise ValueError(f"retry_exponential_backoff must be 0 or from 1 to 10, got {b!r}")
+        _duration("max_retry_delay", self.max_retry_delay)
+        _duration("execution_timeout", self.execution_timeout)
         _one_of("execution_strategy", self.execution_strategy, EXECUTION_STRATEGIES)
         _strings("dependencies", self.dependencies)
         _int("retries", self.retries, low=0, high=10)
@@ -284,7 +300,8 @@ class DAGNode:
             execution_strategy=self.execution_strategy, dependencies=self.dependencies, retries=self.retries,
             retry_delay=self.retry_delay, pool=self.pool, pool_slots=self.pool_slots,
             priority_weight=self.priority_weight, depends_on_past=self.depends_on_past or None,
-            trigger_rule=self.trigger_rule, metadata=metadata,
+            trigger_rule=self.trigger_rule, retry_exponential_backoff=self.retry_exponential_backoff or None,
+            max_retry_delay=self.max_retry_delay, execution_timeout=self.execution_timeout, metadata=metadata,
         )
 
 
@@ -302,21 +319,69 @@ def sensor_node(node_id: str, execution_strategy: str, sensor: Sensor, **task: A
     return DAGNode(node_id, "sensor", execution_strategy, metadata=sensor, **task)
 
 
+_NO_DEFAULT = object()
+
+
+@dataclass
+class Param:
+    """One param of a DAG, a JSON-Schema subset core checks a run's conf
+    against: its type, its default, the values it may take (enum; minimum
+    and maximum for numbers; min_length, max_length and pattern, RE2, for
+    strings), and whether a run cannot do without it."""
+    type: str
+    default: Any = _NO_DEFAULT
+    enum: Optional[list] = None
+    minimum: Optional[float] = None
+    maximum: Optional[float] = None
+    min_length: Optional[int] = None
+    max_length: Optional[int] = None
+    pattern: Optional[str] = None
+    required: bool = False
+    description: Optional[str] = None
+
+    def __post_init__(self):
+        _one_of("type", self.type, PARAM_TYPES)
+        _int("min_length", self.min_length, low=0)
+        _int("max_length", self.max_length, low=0)
+        _bool("required", self.required)
+
+    def to_dict(self) -> dict:
+        out = _set({"type": self.type}, enum=self.enum, minimum=self.minimum, maximum=self.maximum,
+                   min_length=self.min_length, max_length=self.max_length, pattern=self.pattern,
+                   required=self.required or None, description=self.description)
+        if self.default is not _NO_DEFAULT:
+            out["default"] = self.default
+        return out
+
+
+_PARAM_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+
+
 @dataclass
 class DAGConfig:
+    """A DAG: its nodes, and the params each run is given (a run triggered
+    by hand may set them with a conf; every other run takes the defaults),
+    read by its tasks as {{params.<name>}}."""
     dag_id: str
     name: str
     nodes: list[DAGNode]
     description: str = ""
+    params: Optional[dict[str, Param]] = None
 
     def __post_init__(self):
         _text("dag_id", self.dag_id)
         if not all(isinstance(n, DAGNode) for n in self.nodes):
             raise TypeError("nodes must be DAGNodes")
+        for name, p in (self.params or {}).items():
+            if not isinstance(name, str) or not _PARAM_NAME.match(name):
+                raise ValueError(f"param {name!r}: a name is a letter or _ then letters, digits or _")
+            if not isinstance(p, Param):
+                raise TypeError(f"param {name} must be a Param, got {p!r}")
 
     def to_dict(self) -> dict:
         return _set({"dag_id": self.dag_id, "name": self.name}, description=self.description or None,
-                    nodes=[n.to_dict() for n in self.nodes])
+                    nodes=[n.to_dict() for n in self.nodes],
+                    params={k: v.to_dict() for k, v in self.params.items()} if self.params else None)
 
 
 @dataclass
@@ -365,18 +430,25 @@ class TriggerConfig:
     retry_delay: Optional[str] = None
     max_active_runs: Optional[int] = None
     sla: Optional[str] = None
+    # max_active_tasks bounds how many tasks of one run run at once;
+    # dagrun_timeout marks a run still going that long after its start failed.
+    max_active_tasks: Optional[int] = None
+    dagrun_timeout: Optional[str] = None
 
     def __post_init__(self):
         _int("retries", self.retries, low=0)
         _duration("retry_delay", self.retry_delay)
         _int("max_active_runs", self.max_active_runs, low=0)
         _duration("sla", self.sla)
+        _int("max_active_tasks", self.max_active_tasks, low=0, high=1000)
+        _duration("dagrun_timeout", self.dagrun_timeout)
 
     def to_dict(self) -> dict:
         return _set(
             {}, periodic=self.periodic.to_dict() if self.periodic else None,
             event=self.event.to_dict() if self.event else None, retries=self.retries,
             retry_delay=self.retry_delay, max_active_runs=self.max_active_runs, sla=self.sla,
+            max_active_tasks=self.max_active_tasks, dagrun_timeout=self.dagrun_timeout,
         )
 
 
