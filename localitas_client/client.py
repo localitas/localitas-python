@@ -824,6 +824,18 @@ class LocalitasClient:
             body["group_id"] = group_id
         return (self._do("POST", "/apps/filesystem/api/shares", body) or {}).get("shared", 0)
 
+    def add_to_my_files(self, item_id: str, parent_id: str = "root", name: str = "") -> dict:
+        """Add item item_id, a file or folder shared with the caller, to their
+        own files: a link in folder parent_id, named name (the item's own
+        name when ""), named apart where the name is taken. The link grants
+        nothing: it leads only as far as the share does, and is not listed
+        once the share ends. Returns the link (its "target_kind" the item's
+        kind)."""
+        if not name:
+            name = self._do("GET", f"/apps/filesystem/api/nodes/{_esc(item_id)}")["name"]
+        return self._do("POST", "/apps/filesystem/api/nodes", {
+            "kind": "link", "parent_id": parent_id, "name": name, "target_id": item_id, "conflict": "rename"})
+
     def group_member_ids(self, group_id: str) -> list[str]:
         """The ID of every user in group group_id, those of the groups it
         holds too, however deep."""

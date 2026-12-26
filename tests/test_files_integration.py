@@ -105,3 +105,13 @@ class TestShareItems(unittest.TestCase):
     def test_a_nested_groups_members_are_listed_whole(self):
         ids = LocalitasClient(NODE1_URL).with_token(INTEG_TOKEN).group_member_ids("01KCN0000000000000000000V5")
         self.assertEqual(sorted(ids), ["01KCN0000000000000000000A1", "01KCN0000000000000000000B2", "01KCN0000000000000000000C3"])
+
+
+class TestAddToMyFiles(unittest.TestCase):
+    def test_a_share_added_to_bobs_files_reads_until_the_share_ends(self):
+        item = upload(NODE1_URL, INTEG_TOKEN, f"sdk-py-add-{time.time_ns()}.txt", b"shared bytes")
+        LocalitasClient(NODE2_URL).with_token(INTEG_TOKEN).share_items([item["id"]], "read", user_id=BOB_ID)
+        link = LocalitasClient(NODE1_URL).with_token(BOB_TOKEN).add_to_my_files(item["id"])
+        self.assertEqual((link["kind"], link["link_target_id"], link["target_kind"], link["name"]),
+                         ("link", item["id"], "file", item["name"]))
+        self.assertEqual(content(NODE2_URL, BOB_TOKEN, link["id"]), b"shared bytes")
