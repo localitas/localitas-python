@@ -5,7 +5,7 @@ from .client import (
     default_token, is_refused, websocket_url,
 )
 from .automation import (
-    AppCall, CreateAutomationRequest, DAGConfig, DAGNode, EventTrigger, HTTPSettings, PeriodicTrigger, Sensor,
+    AppCall, CreateAutomationRequest, DAGConfig, DAGNode, EventTrigger, HTTPSettings, Param, PeriodicTrigger, Sensor,
     TriggerConfig, event_sensor, file_sensor, http_node, pubsub_sensor, sensor_node, time_sensor,
 )
 from .automation import Branch, BranchCase, BranchCondition, Group, branch_node, COMPLETION_SKIPPED
@@ -19,6 +19,7 @@ __all__ = [
     "DAGNode",
     "EventTrigger",
     "HTTPSettings",
+    "Param",
     "PeriodicTrigger",
     "Sensor",
     "TriggerConfig",
