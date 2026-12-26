@@ -84,3 +84,88 @@ class TestQuota(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+
+class CuttingProxy:
+    """A TCP proxy to a node that cuts the first connection sending it more
+    than cut_after bytes, as a dropped Wi-Fi cuts an upload mid-part."""
+
+    def __init__(self, node_url, cut_after):
+        import socket
+        import threading
+        parsed = urllib.parse.urlparse(node_url)
+        self.target = (parsed.hostname, parsed.port)
+        self.cut_after, self.cuts = cut_after, 0
+        self.listener = socket.socket()
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen()
+        self.url = f"http://127.0.0.1:{self.listener.getsockname()[1]}"
+        self.lock = threading.Lock()
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        import socket
+        import threading
+        while True:
+            try:
+                client, _ = self.listener.accept()
+            except OSError:
+                return
+            upstream = socket.create_connection(self.target)
+            threading.Thread(target=self._pump, args=(client, upstream, True), daemon=True).start()
+            threading.Thread(target=self._pump, args=(upstream, client, False), daemon=True).start()
+
+    def _pump(self, src, dst, upward):
+        sent = 0
+        try:
+            while True:
+                b = src.recv(65536)
+                if not b:
+                    break
+                sent += len(b)
+                if upward and sent > self.cut_after:
+                    with self.lock:
+                        cut = self.cuts == 0
+                        if cut:
+                            self.cuts += 1
+                    if cut:
+                        dst.sendall(b[:len(b) - (sent - self.cut_after)])
+                        break
+                dst.sendall(b)
+        except OSError:
+            pass
+        finally:
+            for sock in (src, dst):
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+
+    def close(self):
+        self.listener.close()
+
+
+class TestUploadFile(unittest.TestCase):
+    def test_an_upload_cut_off_mid_part_goes_on_from_where_core_is(self):
+        data = os.urandom(20 * 1024 * 1024)
+        name = f"sdk-py-upload-{time.time_ns()}.bin"
+        proxy = CuttingProxy(NODE1_URL, 4 * 1024 * 1024)
+        self.addCleanup(proxy.close)
+        node = LocalitasClient(proxy.url).with_token(INTEG_TOKEN).upload_file("root", name, data)
+        self.assertEqual(proxy.cuts, 1)
+        self.assertEqual((node["name"], node["size"]), (name, len(data)))
+        self.assertEqual(content(NODE2_URL, INTEG_TOKEN, node["id"]), data)
+
+    def test_a_taken_name_is_refused_unless_renamed(self):
+        name = f"sdk-py-upload-taken-{time.time_ns()}.txt"
+        client = LocalitasClient(NODE2_URL).with_token(INTEG_TOKEN)
+        first = client.upload_file("root", name, b"first")
+        with self.assertRaises(APIError) as taken:
+            client.upload_file("root", name, b"again")
+        self.assertEqual(taken.exception.status_code, 409)
+        renamed = client.upload_file("root", name, b"again", conflict="rename")
+        self.assertNotEqual((renamed["id"], renamed["name"]), (first["id"], name))
+        replaced = client.upload_file("root", name, b"replaced", conflict="replace")
+        self.assertEqual(replaced["id"], first["id"])
+        self.assertEqual(content(NODE1_URL, INTEG_TOKEN, first["id"]), b"replaced")
