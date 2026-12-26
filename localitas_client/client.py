@@ -2079,6 +2079,52 @@ class AutomationClient:
             body["end"] = end
         return self._client._do("POST", f"/apps/automation/api/runs/{_esc(run_id)}/clear", body)
 
+    def create_backfill(self, automation_id: str, from_: str, to: str, reprocess: str = "",
+                        max_active_runs: Optional[int] = None, reverse: bool = False, conf: Any = None) -> dict:
+        """Backfill a range of a periodic automation's schedule: every slot
+        from ``from_`` to ``to`` (RFC 3339, both included, ``to`` not in the
+        future) that has no run gets one, as the scheduler would have made
+        it. ``reprocess`` ``"failed"`` runs again the failed runs of the
+        range, ``"completed"`` every one that ended (``"none"`` by default).
+        ``max_active_runs`` bounds how many of its runs run at once, beside
+        the automation's own (None: core's default, 10; 0: no bound of its
+        own); ``reverse`` runs the newest slot first; ``conf`` is some of the
+        automation's params, checked against them, every run of the backfill
+        takes. Returns the backfill with its ``progress``; a range that is
+        not one raises core's 400, a second backfill while one is open its
+        409."""
+        body: dict = {"from": from_, "to": to, "reverse": reverse}
+        if reprocess:
+            body["reprocess"] = reprocess
+        if max_active_runs is not None:
+            body["max_active_runs"] = max_active_runs
+        if conf is not None:
+            body["conf"] = conf
+        return self._client._do("POST", f"/apps/automation/api/automations/{_esc(automation_id)}/backfills", body)
+
+    def list_backfills(self, automation_id: str) -> list:
+        """The automation's newest backfills, each with its state (running,
+        paused, cancelled, completed) and progress."""
+        return self._client._do("GET", f"/apps/automation/api/automations/{_esc(automation_id)}/backfills") or []
+
+    def get_backfill(self, backfill_id: str) -> dict:
+        """A backfill with its state and progress."""
+        return self._client._do("GET", f"/apps/automation/api/backfills/{_esc(backfill_id)}")
+
+    def cancel_backfill(self, backfill_id: str) -> dict:
+        """Cancel a backfill: no run of it starts after; each not started
+        ends, marked failed; each started finishes. One completed raises
+        core's 409."""
+        return self._client._do("POST", f"/apps/automation/api/backfills/{_esc(backfill_id)}/cancel")
+
+    def pause_backfill(self, backfill_id: str) -> dict:
+        """Pause a backfill: no run of it starts until it is unpaused."""
+        return self._client._do("POST", f"/apps/automation/api/backfills/{_esc(backfill_id)}/pause")
+
+    def unpause_backfill(self, backfill_id: str) -> dict:
+        """Let a paused backfill's runs start again."""
+        return self._client._do("POST", f"/apps/automation/api/backfills/{_esc(backfill_id)}/unpause")
+
     def publish_result(self, run_id: str, status: str = "completed", result: Any = None, error: str = "",
                        idempotency_key: str = ""):
         """Signal async job completion. Called from inside the background job.
