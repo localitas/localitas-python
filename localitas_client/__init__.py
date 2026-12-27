@@ -2,7 +2,7 @@ from .client import (
     LocalitasClient, APIError, ConfigError, InvalidCacheKeyError, NotTextError, TransportError, AppRef, Announcement,
     PubSubWS,
     AUTOMATION_RUN_ID_HEADER, IDEMPOTENCY_KEY_HEADER, PHASE_RAFT_READY, PHASE_READY, PHASE_SERVING,
-    default_token, is_refused, websocket_url,
+    WEBHOOK_SIGNATURE_HEADER, default_token, is_refused, sign_webhook, websocket_url,
 )
 from .automation import (
     AppCall, AssetTrigger, CreateAutomationRequest, DAGConfig, DAGNode, EventTrigger, HTTPSettings, Param,
@@ -66,6 +66,8 @@ __all__ = [
     "default_token",
     "AUTOMATION_RUN_ID_HEADER",
     "IDEMPOTENCY_KEY_HEADER",
+    "WEBHOOK_SIGNATURE_HEADER",
+    "sign_webhook",
     "PHASE_RAFT_READY",
     "PHASE_SERVING",
     "PHASE_READY",
