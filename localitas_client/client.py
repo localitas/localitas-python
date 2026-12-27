@@ -1355,6 +1355,14 @@ def _esc(s: str) -> str:
     return urllib.parse.quote(str(s), safe="")
 
 
+# The levels an automation is shared at (Airflow's can_read and can_edit
+# per DAG; Google Drive's viewer, editor, owner).
+SHARE_READ = "read"
+SHARE_WRITE = "write"
+SHARE_ADMIN = "admin"
+SHARE_LEVELS = (SHARE_READ, SHARE_WRITE, SHARE_ADMIN)
+
+
 def _map_index(i) -> int:
     """A mapped task instance's index: an int from 0."""
     if not isinstance(i, int) or isinstance(i, bool) or i < 0:
@@ -2249,6 +2257,37 @@ class AutomationClient:
     def unpause_backfill(self, backfill_id: str) -> dict:
         """Let a paused backfill's runs start again."""
         return self._client._do("POST", f"/apps/automation/api/backfills/{_esc(backfill_id)}/unpause")
+
+    def share(self, automation_id: str, user_id: str, level: str = SHARE_READ) -> dict:
+        """Share the automation with ``user_id`` at ``level``: ``"read"``
+        sees it, its versions and its runs; ``"write"`` also runs, edits,
+        clears and backfills it; ``"admin"`` also shares and deletes it (its
+        owner is admin). A run of a shared automation acts as its owner,
+        whoever starts it. Replaces a level the person had; returns
+        ``{"automation_id", "owner_id", "shares"}``. Takes admin on the
+        automation; the cluster's own automations, the owner and unknown
+        people raise core's 400."""
+        if level not in SHARE_LEVELS:
+            raise ValueError(f"a share's level is read, write or admin, not {level!r}")
+        if not user_id:
+            raise ValueError("a share names the person it is for")
+        return self._client._do("POST", f"/apps/automation/api/automations/{_esc(automation_id)}/shares",
+                                {"user_id": user_id, "level": level})
+
+    def unshare(self, automation_id: str, user_id: str) -> None:
+        """Stop sharing the automation with ``user_id``; none is no error."""
+        self._client._do("DELETE", f"/apps/automation/api/automations/{_esc(automation_id)}/shares/{_esc(user_id)}")
+
+    def shares(self, automation_id: str) -> dict:
+        """The automation's ``owner_id`` and its ``shares``: each
+        ``user_id``, ``level``, ``email``, ``name``, ``created_by``,
+        ``created_at``. Takes admin on the automation."""
+        return self._client._do("GET", f"/apps/automation/api/automations/{_esc(automation_id)}/shares")
+
+    def list_shared(self) -> list:
+        """The automations other people shared with you, each with your
+        level on it (``access``)."""
+        return (self._client._do("GET", "/apps/automation/api/automations?source=shared") or {}).get("automations") or []
 
     def enable_webhook(self, automation_id: str) -> dict:
         """Turn the automation's webhook on (yours, with write scope):

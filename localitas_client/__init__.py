@@ -2,6 +2,7 @@ from .client import (
     LocalitasClient, APIError, ConfigError, InvalidCacheKeyError, NotTextError, TransportError, AppRef, Announcement,
     PubSubWS,
     AUTOMATION_RUN_ID_HEADER, IDEMPOTENCY_KEY_HEADER, PHASE_RAFT_READY, PHASE_READY, PHASE_SERVING,
+    SHARE_ADMIN, SHARE_READ, SHARE_WRITE,
     WEBHOOK_SIGNATURE_HEADER, default_token, is_refused, sign_webhook, websocket_url,
 )
 from .automation import (
@@ -17,6 +18,9 @@ from .migrator import Migrator
 from . import crypto, scope
 
 __all__ = [
+    "SHARE_ADMIN",
+    "SHARE_READ",
+    "SHARE_WRITE",
     "AppCall",
     "AssetTrigger",
     "all_of",
