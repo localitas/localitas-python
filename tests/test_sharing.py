@@ -19,6 +19,9 @@ class SharingTest(unittest.TestCase):
             "GET /apps/automation/api/automations/auto_1/shares": (200, SHARES),
             "DELETE /apps/automation/api/automations/auto_1/shares/bob%2Fx": (204, None),
             "GET /apps/automation/api/automations": (200, {"automations": [{"id": "auto_9", "owner_id": "carol", "access": "write"}], "count": 1}),
+            "DELETE /apps/automation/api/automations/auto_1/shares/groups/fam%20ily": (204, None),
+            "POST /apps/automation/api/automations/auto_1/transfer": (200, {"automation_id": "auto_1", "owner_id": "bob", "previous_owner_id": "alice"}),
+            "POST /apps/automation/api/automations/auto_busy/transfer": (409, {"error": "cannot transfer now: a run of it is going"}),
         })
         self.addCleanup(self.core.close)
         self.a = LocalitasClient(base_url=self.core.url, token="t").automation()
@@ -48,6 +51,33 @@ class SharingTest(unittest.TestCase):
             self.a.share("auto_1", "bob", "owner")
         with self.assertRaises(ValueError):
             self.a.share("auto_1", "")
+        with self.assertRaises(Exception):
+            self.core.next_call(timeout=0.2)
+
+    def test_a_group_share_sends_the_group_and_unshares_by_its_route(self):
+        self.a.share_group("auto_1", "family", SHARE_WRITE)
+        call = self.core.next_call()
+        self.assertEqual((call.method, call.path, call.body),
+                         ("POST", "/apps/automation/api/automations/auto_1/shares", {"group_id": "family", "level": "write"}))
+        self.assertIsNone(self.a.unshare_group("auto_1", "fam ily"))
+        self.assertEqual(self.core.next_call().path, "/apps/automation/api/automations/auto_1/shares/groups/fam%20ily")
+        with self.assertRaises(ValueError):
+            self.a.share_group("auto_1", "")
+        with self.assertRaises(ValueError):
+            self.a.share_group("auto_1", "family", "owner")
+        with self.assertRaises(Exception):
+            self.core.next_call(timeout=0.2)
+
+    def test_a_transfer_names_the_new_owner_and_raises_a_refusal(self):
+        got = self.a.transfer("auto_1", "bob")
+        self.assertEqual(got, {"automation_id": "auto_1", "owner_id": "bob", "previous_owner_id": "alice"})
+        self.assertEqual(self.core.next_call().body, {"user_id": "bob"})
+        with self.assertRaises(APIError) as cm:
+            self.a.transfer("auto_busy", "bob")
+        self.assertEqual(cm.exception.status_code, 409)
+        self.core.next_call()
+        with self.assertRaises(ValueError):
+            self.a.transfer("auto_1", "")
         with self.assertRaises(Exception):
             self.core.next_call(timeout=0.2)
 
