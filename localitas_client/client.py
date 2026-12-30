@@ -2274,15 +2274,48 @@ class AutomationClient:
         return self._client._do("POST", f"/apps/automation/api/automations/{_esc(automation_id)}/shares",
                                 {"user_id": user_id, "level": level})
 
+    def share_group(self, automation_id: str, group_id: str, level: str = SHARE_READ) -> dict:
+        """Share the automation with the group ``group_id`` at ``level``:
+        everyone in it, however deep, for as long as they are in it. A
+        person's own grant and their groups' add up (the strongest is
+        theirs). Returns the grants, as ``share`` does; an unknown group
+        raises core's 400."""
+        if level not in SHARE_LEVELS:
+            raise ValueError(f"a share's level is read, write or admin, not {level!r}")
+        if not group_id:
+            raise ValueError("a group share names the group it is for")
+        return self._client._do("POST", f"/apps/automation/api/automations/{_esc(automation_id)}/shares",
+                                {"group_id": group_id, "level": level})
+
     def unshare(self, automation_id: str, user_id: str) -> None:
         """Stop sharing the automation with ``user_id``; none is no error."""
         self._client._do("DELETE", f"/apps/automation/api/automations/{_esc(automation_id)}/shares/{_esc(user_id)}")
 
+    def unshare_group(self, automation_id: str, group_id: str) -> None:
+        """Stop sharing the automation with the group ``group_id``; none is
+        no error."""
+        self._client._do("DELETE", f"/apps/automation/api/automations/{_esc(automation_id)}/shares/groups/{_esc(group_id)}")
+
     def shares(self, automation_id: str) -> dict:
-        """The automation's ``owner_id`` and its ``shares``: each
-        ``user_id``, ``level``, ``email``, ``name``, ``created_by``,
-        ``created_at``. Takes admin on the automation."""
+        """The automation's ``owner_id`` and its ``shares``: each a person's
+        (``user_id``, ``email``) or a group's (``group_id``), with its
+        ``level``, ``name``, ``created_by`` and ``created_at``. Takes admin
+        on the automation."""
         return self._client._do("GET", f"/apps/automation/api/automations/{_esc(automation_id)}/shares")
+
+    def transfer(self, automation_id: str, user_id: str) -> dict:
+        """Hand the automation to ``user_id``, who owns it from then on: its
+        runs act as them, its grants stay, its webhook is turned off, and
+        its previous owner keeps no access unless a grant gives it. Returns
+        ``{"automation_id", "owner_id", "previous_owner_id"}``. Only its
+        owner transfers it, or an admin of the cluster when its owner is
+        gone (core's 403); a person whose account makes no automations or
+        who could not save it raises core's 400, a run or backfill going or
+        a name the new owner has core's 409."""
+        if not user_id:
+            raise ValueError("a transfer names the person it goes to")
+        return self._client._do("POST", f"/apps/automation/api/automations/{_esc(automation_id)}/transfer",
+                                {"user_id": user_id})
 
     def list_shared(self) -> list:
         """The automations other people shared with you, each with your
