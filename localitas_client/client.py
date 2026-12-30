@@ -1355,6 +1355,11 @@ def _esc(s: str) -> str:
     return urllib.parse.quote(str(s), safe="")
 
 
+def _variables_path(cluster: bool) -> str:
+    """Where the caller's variables are, or the cluster's."""
+    return "/apps/automation/api/cluster-variables" if cluster else "/apps/automation/api/variables"
+
+
 # The levels an automation is shared at (Airflow's can_read and can_edit
 # per DAG; Google Drive's viewer, editor, owner).
 SHARE_READ = "read"
@@ -2210,6 +2215,39 @@ class AutomationClient:
             path += "?" + urllib.parse.urlencode(query)
         return self._client._do("GET", path).get("events", [])
 
+    def list_variables(self) -> dict:
+        """The caller's variables and the cluster's: ``{"variables": [...],
+        "cluster": [...]}``, each ``{"id", "scope", "name", "value",
+        "description", ...}``. A task's settings read one as
+        ``{{var.<name>}}``: its automation's owner's, else the cluster's of
+        that name, when each try starts; one neither has fails the try."""
+        return self._client._do("GET", "/apps/automation/api/variables")
+
+    def get_variable(self, variable_id: str) -> dict:
+        """A variable of the caller's or the cluster's; another person's
+        raises core's 404."""
+        return self._client._do("GET", f"/apps/automation/api/variables/{_esc(variable_id)}")
+
+    def set_variable(self, name: str, value: str, description: str = "", cluster: bool = False) -> dict:
+        """Make a variable of the caller's, or with ``cluster`` the
+        cluster's (admins). A name they have raises core's 409; a name that
+        names a secret (password, token, secret, api_key, ...) its 400:
+        secrets go in the vault."""
+        return self._client._do("POST", _variables_path(cluster),
+                                {"name": name, "value": value, "description": description})
+
+    def update_variable(self, variable_id: str, name: str, value: str, description: str = "",
+                        cluster: bool = False) -> dict:
+        """Rename a variable or change its value or description: the
+        caller's, or with ``cluster`` the cluster's (admins)."""
+        return self._client._do("PUT", f"{_variables_path(cluster)}/{_esc(variable_id)}",
+                                {"name": name, "value": value, "description": description})
+
+    def delete_variable(self, variable_id: str, cluster: bool = False) -> None:
+        """Delete a variable of the caller's, or with ``cluster`` the
+        cluster's (admins)."""
+        self._client._do("DELETE", f"{_variables_path(cluster)}/{_esc(variable_id)}")
+
     def versions(self, automation_id: str) -> dict:
         """The automation's versions, newest first: ``{"current", "versions":
         [{"id", "version", "created_by", "created_at", "runs"}]}``. Each create
@@ -2266,6 +2304,22 @@ class AutomationClient:
         if conf is not None:
             body["conf"] = conf
         return self._client._do("POST", f"/apps/automation/api/automations/{_esc(automation_id)}/backfills", body)
+
+    def dry_run_backfill(self, automation_id: str, from_: str, to: str, reprocess: str = "",
+                         max_active_runs: Optional[int] = None, reverse: bool = False, conf: Any = None) -> dict:
+        """What ``create_backfill`` with these arguments would do, making
+        nothing (Airflow's backfill dry run): ``{"slots": [{"logical_time",
+        "node", "action": "create" | "reprocess", "run_id"}], "total",
+        "skipped", ...}``, the slots in the order its runs would be made.
+        Refuses what a backfill refuses, but a backfill already open."""
+        body: dict = {"from": from_, "to": to, "reverse": reverse}
+        if reprocess:
+            body["reprocess"] = reprocess
+        if max_active_runs is not None:
+            body["max_active_runs"] = max_active_runs
+        if conf is not None:
+            body["conf"] = conf
+        return self._client._do("POST", f"/apps/automation/api/automations/{_esc(automation_id)}/backfills/dry_run", body)
 
     def list_backfills(self, automation_id: str) -> list:
         """The automation's newest backfills, each with its state (running,
