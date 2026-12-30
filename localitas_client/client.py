@@ -739,8 +739,24 @@ class LocalitasClient:
         return result.get("group_ids", [])
 
     def list_users(self) -> list[dict]:
+        """The cluster's people: each {"id", "email", "name"}, and
+        "disabled_at" (Unix seconds) for one an admin disabled."""
         result = self._do("GET", "/api/users")
         return result.get("users", [])
+
+    def disable_user(self, user_id: str) -> dict:
+        """Disable the person (admins only): they sign in through no door
+        (their sessions end, their tokens are refused) and their
+        automations do not run, until enable_user; recorded in the audit
+        log. Raises core's 409 for yourself, the last enabled admin, no
+        such person, or one disabled already."""
+        return self._do("POST", f"/api/users/{_esc(user_id)}/disable")
+
+    def enable_user(self, user_id: str) -> dict:
+        """Enable a disabled person again (admins only): they sign in again
+        and their automations that were on run again. Raises core's 409
+        for no such person or one not disabled."""
+        return self._do("POST", f"/api/users/{_esc(user_id)}/enable")
 
     def list_role_requests(self) -> dict:
         """What every app asks for in its roles.json, read from the apps now:

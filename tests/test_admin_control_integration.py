@@ -58,6 +58,23 @@ class TestAdminControl(unittest.TestCase):
             self.bob.audit_log()
         self.assertEqual(cm.exception.status_code, 403)
 
+    def test_disabling_is_an_admins_and_refused_for_oneself(self):
+        """Disabling: bob (no admin) is refused, alice disabling herself or
+        no one is refused; people are listed with their state. (Disabling a
+        person is shown end to end by the Go SDK's suite, which runs alone:
+        the Python suites may run beside others using bob's token.)"""
+        with self.assertRaises(APIError) as cm:
+            self.bob.disable_user(ALICE_ID)
+        self.assertEqual(cm.exception.status_code, 403)
+        for who in (ALICE_ID, "01KCN00000000000000000NONE"):
+            with self.assertRaises(APIError) as cm:
+                self.alice.disable_user(who)
+            self.assertEqual(cm.exception.status_code, 409)
+        with self.assertRaises(APIError) as cm:
+            self.alice.enable_user(BOB_ID)
+        self.assertEqual(cm.exception.status_code, 409)
+        self.assertIn(BOB_ID, {u["id"] for u in self.alice.list_users() if not u.get("disabled_at")})
+
 
 if __name__ == "__main__":
     unittest.main()
