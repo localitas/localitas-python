@@ -753,6 +753,35 @@ class LocalitasClient:
         is saved as a role for that app alone, returned. Admins only."""
         return self._do("POST", f"/api/app-roles/{_esc(app)}/{_esc(name)}/approve")
 
+    # ── Audit log ──────────────────────────────────────────────
+    # What admins did to what people keep, and to people: each entry
+    # {"id", "actor_id", "action", "app", "resource_type", "resource_id",
+    #  "owner_id", "detail", "created_at"}, newest first; a page is
+    # {"entries", "next"}, next the before of the page after.
+
+    @staticmethod
+    def _audit_query(actor_id: str = "", owner_id: str = "", app: str = "", resource_type: str = "",
+                     resource_id: str = "", action: str = "", since: int = 0, before: str = "", limit: int = 0) -> str:
+        params = {"actor_id": actor_id, "owner_id": owner_id, "app": app, "resource_type": resource_type,
+                  "resource_id": resource_id, "action": action, "before": before}
+        if since:
+            params["since"] = str(since)
+        if limit:
+            params["limit"] = str(limit)
+        q = "&".join(f"{k}={_esc(v)}" for k, v in sorted(params.items()) if v)
+        return "?" + q if q else ""
+
+    def audit_log(self, **filters) -> dict:
+        """The cluster's audit log, narrowed by actor_id, owner_id, app,
+        resource_type, resource_id, action, since (Unix seconds), before
+        and limit. Admins only (core's 403 otherwise)."""
+        return self._do("GET", "/api/audit" + self._audit_query(**filters))
+
+    def my_audit(self, **filters) -> dict:
+        """What was done to your things and to you, narrowed as audit_log
+        (its owner_id is yours whatever you name)."""
+        return self._do("GET", "/api/audit/mine" + self._audit_query(**filters))
+
     # ── Cluster settings ───────────────────────────────────────
     # A cluster setting is one value every node runs a key core declares
     # with, replicated through Raft; it wins over each node's
@@ -2307,11 +2336,12 @@ class AutomationClient:
         """Hand the automation to ``user_id``, who owns it from then on: its
         runs act as them, its grants stay, its webhook is turned off, and
         its previous owner keeps no access unless a grant gives it. Returns
-        ``{"automation_id", "owner_id", "previous_owner_id"}``. Only its
-        owner transfers it, or an admin of the cluster when its owner is
-        gone (core's 403); a person whose account makes no automations or
-        who could not save it raises core's 400, a run or backfill going or
-        a name the new owner has core's 409."""
+        ``{"automation_id", "owner_id", "previous_owner_id"}``. Its owner
+        transfers it, or an admin of the cluster (recorded in the audit
+        log, its owner told); anyone else raises core's 403. A person whose
+        account makes no automations or who could not save it raises core's
+        400, a run or backfill going or a name the new owner has core's
+        409."""
         if not user_id:
             raise ValueError("a transfer names the person it goes to")
         return self._client._do("POST", f"/apps/automation/api/automations/{_esc(automation_id)}/transfer",
@@ -2321,6 +2351,21 @@ class AutomationClient:
         """The automations other people shared with you, each with your
         level on it (``access``)."""
         return (self._client._do("GET", "/apps/automation/api/automations?source=shared") or {}).get("automations") or []
+
+    def get(self, automation_id: str) -> dict:
+        """The automation, with your level on it (``access``) and, for an
+        admin of the cluster on another person's, ``admin_control``: what
+        they open and change is recorded and its owner told."""
+        return self._client._do("GET", f"/apps/automation/api/automations/{_esc(automation_id)}")
+
+    def list_everyones(self, away_only: bool = False) -> list:
+        """Other people's automations you may read, each with its ``owner``
+        (``id``, ``name``, ``email``, ``state``: active, disabled or gone):
+        every person's for an admin of the cluster, what is shared with
+        anyone else. ``away_only`` keeps those whose owner is disabled or
+        gone, for an admin to transfer or delete."""
+        path = "/apps/automation/api/automations?source=everyone" + ("&owner=away" if away_only else "")
+        return (self._client._do("GET", path) or {}).get("automations") or []
 
     def enable_webhook(self, automation_id: str) -> dict:
         """Turn the automation's webhook on (yours, with write scope):
