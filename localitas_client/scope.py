@@ -10,6 +10,7 @@ The scope hierarchy is: guest < read < write < admin.
 import base64
 import hashlib
 import json
+import logging
 import os
 import time
 import urllib.request
@@ -41,6 +42,34 @@ _REFUSED = "legacy identity tokens are no longer accepted"
 _public_keys = None  # kid -> Ed25519 public key; None until resolved
 _last_fetch = 0.0
 _fetched_key = False
+
+NO_IDENTITY_KEY_MESSAGE = (
+    "this app cannot verify who is calling: it holds no identity public key of core's; "
+    "give it LOCALITAS_IDENTITY_PUBLIC_KEY, or CORE_URL and LOCALITAS_API_TOKEN to fetch it from core"
+)
+
+_log = logging.getLogger("localitas_client")
+_no_key_logged = False  # the log says so, since a token last verified
+
+
+class NoIdentityKeyError(ValueError):
+    """The app holds no public key of core's to verify identity tokens with
+    (no LOCALITAS_IDENTITY_PUBLIC_KEY, none fetched from core): the app is
+    not set up, and the caller's token may be good. Answer it ``status``
+    (503), not 401."""
+
+    status = 503
+
+    def __init__(self):
+        super().__init__(NO_IDENTITY_KEY_MESSAGE)
+
+
+def _no_identity_key() -> NoIdentityKeyError:
+    global _no_key_logged
+    if not _no_key_logged:
+        _no_key_logged = True
+        _log.error("refusing every request: %s", NO_IDENTITY_KEY_MESSAGE)
+    return NoIdentityKeyError()
 
 
 def _b64url_decode(s: str) -> bytes:
@@ -154,7 +183,10 @@ def parse_bearer_token(token: str, now: float = None) -> dict:
     token, and one expired (beyond two minutes of clock skew). A token that
     looks issued in the future is taken: the app's clock may be behind
     core's. Tokens not signed with an Ed25519 key (the old HMAC tokens)
-    and tokens without an expiry are always refused."""
+    and tokens without an expiry are always refused. An app holding no key
+    to verify with raises NoIdentityKeyError (a ValueError), logged once
+    until a token verifies again."""
+    global _no_key_logged
     payload, sep, sig = token.partition(".")
     if not sep or not payload or not sig:
         raise ValueError("identity token is not signed")
@@ -171,7 +203,9 @@ def parse_bearer_token(token: str, now: float = None) -> dict:
     keys = _resolve()
     pub = keys.get(kid)
     if pub is None:
-        raise ValueError("identity token signed with an unknown key" if keys else "no identity public key: set LOCALITAS_IDENTITY_PUBLIC_KEY")
+        if not keys:
+            raise _no_identity_key()
+        raise ValueError("identity token signed with an unknown key")
     try:
         raw_sig = _b64url_decode(sig)
     except ValueError as e:
@@ -188,6 +222,7 @@ def parse_bearer_token(token: str, now: float = None) -> dict:
     # token is core's all the same. Only its expiry ends it.
     if current > exp + _CLOCK_SKEW:
         raise ValueError("identity token expired")
+    _no_key_logged = False
     return claims
 
 
@@ -207,12 +242,16 @@ def identity_from_auth_header(authorization: str) -> dict:
     empty dict if absent/invalid. Core addresses each identity it hands an
     app to that app's ID (LOCALITAS_APP_ID, set for an app core started): an
     app that knows its ID takes no token addressed to another, so no app can
-    pass on one it was handed as core's word or as the person's."""
+    pass on one it was handed as core's word or as the person's. An app
+    holding no key to verify with raises NoIdentityKeyError: the app's
+    misconfiguration, which it answers 503, not the caller's bad token."""
     token = token_from_auth_header(authorization)
     if not token:
         return {}
     try:
         claims = parse_bearer_token(token)
+    except NoIdentityKeyError:
+        raise
     except Exception:
         return {}
     app_id = os.environ.get(APP_ID_VAR, "")
@@ -234,7 +273,9 @@ def caller_app(claims: dict) -> str:
 def require_scope(authorization: str, required: str) -> dict:
     """Enforce a minimum scope for a request's Authorization header. Returns the
     caller's identity claims on success. Raises PermissionError if the token is
-    missing/invalid (401-equivalent) or under-scoped (403-equivalent).
+    missing/invalid (401-equivalent) or under-scoped (403-equivalent), and
+    NoIdentityKeyError (its ``status``, 503) if the app holds no key to
+    verify any token with.
 
     Framework-agnostic — call it from a FastAPI dependency, Flask before_request,
     or a WSGI wrapper, passing ``request.headers.get("authorization")``.

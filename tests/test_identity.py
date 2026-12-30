@@ -277,5 +277,54 @@ class TestWithCore(IdentityTestCase):
         self.assertEqual(_Core.seen, [f"Bearer {original}", f"Bearer {_Core.refreshed_token}"])
 
 
+class TestNoIdentityKey(unittest.TestCase):
+    """An app holding no public key of core's (no LOCALITAS_IDENTITY_PUBLIC_KEY,
+    none fetched from core) cannot verify any token: that is the app's
+    misconfiguration, a 503 naming what it lacks, not the caller's bad token
+    (an empty identity, answered 401). The app logs it once until a token
+    verifies again, and neither says nor logs a secret."""
+
+    def setUp(self):
+        self.addCleanup(scope.set_identity_public_keys, GOLDEN_PUBLIC_KEY)
+
+    def keyless(self):
+        scope.set_identity_public_keys()
+
+    def test_no_key_is_the_apps_misconfiguration(self):
+        good = f"Bearer {sign_ed25519(SEED, fresh(T0, ttl=10**9))}"
+        scope.set_identity_public_keys(GOLDEN_PUBLIC_KEY)
+        self.assertEqual(scope.identity_from_auth_header(good)["user_id"], "u1")
+        self.keyless()
+        with environment(LOCALITAS_API_TOKEN=TEST_API_TOKEN), self.assertLogs("localitas_client", level="ERROR") as logs:
+            for _ in range(3):
+                for call in (lambda: scope.identity_from_auth_header(good), lambda: scope.require_scope(good, scope.SCOPE_READ)):
+                    with self.assertRaises(scope.NoIdentityKeyError) as caught:
+                        call()
+                    self.assertEqual(caught.exception.status, 503)
+                    self.assertIn("LOCALITAS_IDENTITY_PUBLIC_KEY", str(caught.exception))
+                    self.assertNotIn(TEST_API_TOKEN, str(caught.exception))
+                    self.assertNotIsInstance(caught.exception, PermissionError)
+        self.assertEqual(len(logs.records), 1, logs.output)
+        self.assertIn("LOCALITAS_IDENTITY_PUBLIC_KEY", logs.output[0])
+        self.assertNotIn(TEST_API_TOKEN, logs.output[0])
+
+        scope.set_identity_public_keys(GOLDEN_PUBLIC_KEY)
+        self.assertEqual(scope.identity_from_auth_header(good)["user_id"], "u1")
+        forged = f"Bearer {sign_ed25519(bytes([9]) * 32, fresh(T0, ttl=10**9))}"
+        self.assertEqual(scope.identity_from_auth_header(forged), {})
+        with self.assertRaises(PermissionError):
+            scope.require_scope(forged, scope.SCOPE_READ)
+        self.keyless()
+        with self.assertLogs("localitas_client", level="ERROR") as again:
+            with self.assertRaises(scope.NoIdentityKeyError):
+                scope.identity_from_auth_header(good)
+        self.assertEqual(len(again.records), 1)
+
+    def test_no_token_and_a_legacy_token_stay_an_empty_identity(self):
+        self.keyless()
+        self.assertEqual(scope.identity_from_auth_header(""), {})
+        self.assertEqual(scope.identity_from_auth_header(f"Bearer {LEGACY_GOLDEN_TOKEN}"), {})
+
+
 if __name__ == "__main__":
     unittest.main()
