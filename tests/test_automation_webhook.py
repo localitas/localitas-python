@@ -6,7 +6,9 @@ import hmac
 import time
 import unittest
 
-from localitas_client import LocalitasClient, WEBHOOK_SIGNATURE_HEADER, sign_webhook
+from localitas_client import (
+    GITHUB_SIGNATURE_HEADER, LocalitasClient, WEBHOOK_SIGNATURE_HEADER, sign_webhook, sign_webhook_github,
+)
 from localitas_client.client import APIError
 from tests.local_core import LocalCore
 
@@ -46,6 +48,23 @@ class WebhookTest(unittest.TestCase):
         self.assertEqual(cm.exception.status_code, 409)
 
 
+class RotateWebhookTest(unittest.TestCase):
+    def setUp(self):
+        self.core = LocalCore({
+            "POST /apps/automation/api/automations/auto_1/webhook/rotate": (
+                200, dict(ON, secret="lcwh_two", previous_secret_expires_at="2026-12-30T10:00:01Z")),
+        })
+        self.addCleanup(self.core.close)
+        self.a = LocalitasClient(base_url=self.core.url, token="t").automation()
+
+    def test_the_old_secret_is_kept_unless_expired(self):
+        rotated = self.a.rotate_webhook("auto_1")
+        self.assertEqual((rotated["secret"], rotated["previous_secret_expires_at"]), ("lcwh_two", "2026-12-30T10:00:01Z"))
+        self.assertEqual(self.core.next_call().body, {"expire_previous": False})
+        self.a.rotate_webhook("auto_1", expire_previous=True)
+        self.assertEqual(self.core.next_call().body, {"expire_previous": True})
+
+
 class SignWebhookTest(unittest.TestCase):
     def test_the_helps_openssl_recipe(self):
         got = sign_webhook("lcwh_test", b'{"city":"Lyon","days":3}', at=1798765432)
@@ -61,6 +80,13 @@ class SignWebhookTest(unittest.TestCase):
         self.assertEqual(got, f"t={t},v1={want}")
         self.assertNotEqual(sign_webhook("lcwh_s", b"{}", at=t), sign_webhook("lcwh_s", b"[]", at=t))
         self.assertNotEqual(sign_webhook("lcwh_s", b"{}", at=t), sign_webhook("lcwh_x", b"{}", at=t))
+
+    def test_githubs_format_is_githubs(self):
+        # docs.github.com, "Validating webhook deliveries": their test values.
+        got = sign_webhook_github("It's a Secret to Everybody", b"Hello, World!")
+        self.assertEqual(got, "sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17")
+        self.assertNotEqual(sign_webhook_github("It's a Secret to Everybody", b"Hello, World?"), got)
+        self.assertEqual(GITHUB_SIGNATURE_HEADER, "X-Hub-Signature-256")
 
 
 if __name__ == "__main__":
