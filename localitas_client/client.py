@@ -2027,6 +2027,38 @@ def sign_webhook(secret: str, body: bytes, at: Optional[float] = None) -> str:
     return f"t={t},v1={mac.hexdigest()}"
 
 
+# GITHUB_SIGNATURE_HEADER carries a webhook request's signature in GitHub's
+# format, which core also takes.
+GITHUB_SIGNATURE_HEADER = "X-Hub-Signature-256"
+
+
+def sign_webhook_github(secret: str, body: bytes) -> str:
+    """The X-Hub-Signature-256 value GitHub sends for ``body`` signed with
+    ``secret``: ``sha256=<hex HMAC-SHA256 of the body>``. It has no
+    timestamp, so core keys its run by the signature alone."""
+    return "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+
+
+def webhook_payload(run: Optional[dict]) -> Optional[dict]:
+    """The request a run its webhook started carries as its ``event_data``,
+    and its tasks read as ``{{event.body.<field>}}`` and
+    ``{{event.headers.<name>}}``: ``{"body": <the JSON body>, "headers":
+    {...}}``, the headers that say what the delivery is keyed in lower case
+    with - as _ (``x_github_event``, ``x_github_delivery``, ...), never a
+    signature, token or cookie. None for any other run."""
+    if not run or run.get("triggered_by") != "webhook":
+        return None
+    data = run.get("event_data")
+    if isinstance(data, str):
+        try:
+            data = json.loads(data)
+        except ValueError:
+            return None
+    if not isinstance(data, dict) or not isinstance(data.get("headers"), dict):
+        return None
+    return {"body": data.get("body"), "headers": data["headers"]}
+
+
 def _header(headers, name: str) -> str:
     value = headers.get(name)
     if value is None and isinstance(headers, Mapping):
@@ -2328,19 +2360,25 @@ class AutomationClient:
         raises core's 409: rotate it."""
         return self._client._do("POST", f"/apps/automation/api/automations/{_esc(automation_id)}/webhook")
 
-    def rotate_webhook(self, automation_id: str) -> dict:
-        """Give the webhook a new ``secret``, shown this once; requests
-        signed with the old one are refused from now on. One that is off
-        raises core's 409."""
-        return self._client._do("POST", f"/apps/automation/api/automations/{_esc(automation_id)}/webhook/rotate")
+    def rotate_webhook(self, automation_id: str, expire_previous: bool = False) -> dict:
+        """Give the webhook a new ``secret``, shown this once. Requests
+        signed with the old one are still accepted until the answer's
+        ``previous_secret_expires_at`` (core's webhook_rotation_overlap), so
+        senders can move to the new one; ``expire_previous`` refuses the old
+        one at once (a secret that leaked). One that is off raises core's
+        409."""
+        return self._client._do("POST", f"/apps/automation/api/automations/{_esc(automation_id)}/webhook/rotate",
+                                {"expire_previous": bool(expire_previous)})
 
     def disable_webhook(self, automation_id: str) -> None:
-        """Turn the webhook off: its secret is deleted and every request to
-        its url is refused."""
+        """Turn the webhook off: its secrets are deleted and every request
+        to its url is refused."""
         self._client._do("DELETE", f"/apps/automation/api/automations/{_esc(automation_id)}/webhook")
 
     def webhook(self, automation_id: str) -> dict:
-        """The webhook: ``enabled`` and its ``url``; never the secret."""
+        """The webhook: ``enabled``, its ``url`` and, while a rotated-out
+        secret is still accepted, ``previous_secret_expires_at``; never a
+        secret."""
         return self._client._do("GET", f"/apps/automation/api/automations/{_esc(automation_id)}/webhook")
 
     def respond(self, run_id: str, task: str, chosen: list, params: Optional[dict] = None) -> dict:
