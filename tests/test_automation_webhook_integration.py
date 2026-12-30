@@ -11,15 +11,17 @@ import unittest
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from localitas_client import GITHUB_SIGNATURE_HEADER, WEBHOOK_SIGNATURE_HEADER, sign_webhook, sign_webhook_github
+from localitas_client import (
+    GITHUB_SIGNATURE_HEADER, WEBHOOK_SIGNATURE_HEADER, sign_webhook, sign_webhook_github, webhook_payload,
+)
 from tests.test_automation_controls_integration import HeldEndpoint, node
 
 
-def post_hook(base, automation_id, body, secret=None, github=False):
+def post_hook(base, automation_id, body, secret=None, github=False, headers=None):
     """POST body to the webhook through base, no token, signed with secret,
-    GitHub's way when github."""
+    GitHub's way when github, with headers added."""
     req = Request(f"{base}/apps/automation/hooks/{automation_id}", data=body, method="POST",
-                  headers={"Content-Type": "application/json"})
+                  headers={"Content-Type": "application/json", **(headers or {})})
     if secret and github:
         req.add_header(GITHUB_SIGNATURE_HEADER, sign_webhook_github(secret, body))
     elif secret:
@@ -57,8 +59,17 @@ class TestAutomationWebhook(unittest.TestCase):
         self.assertEqual(code, 202, answer)
         run = a.wait_for_run(answer["run_id"], timeout=120)
         self.assertEqual((run["status"], run["triggered_by"]), ("completed", "webhook"))
+        self.assertEqual(webhook_payload(run), {"body": {}, "headers": {"content_type": "application/json"}})
 
-        self.assertEqual(post_hook(n2url, auto["id"], b"{}", made["secret"], github=True)[0], 202)
+        push = b'{"ref":"refs/heads/main","repository":{"full_name":"octo/hello"},"commits":[],"pusher":{"name":"octo"}}'
+        code, answer = post_hook(n2url, auto["id"], push, made["secret"], github=True,
+                                 headers={"X-GitHub-Event": "push", "X-GitHub-Delivery": "sdk-py-delivery"})
+        self.assertEqual(code, 202, answer)
+        pushed = webhook_payload(a.wait_for_run(answer["run_id"], timeout=120))
+        self.assertEqual(pushed["body"], json.loads(push))
+        self.assertEqual((pushed["headers"]["x_github_event"], pushed["headers"]["x_github_delivery"]), ("push", "sdk-py-delivery"))
+        self.assertNotIn("x_hub_signature_256", pushed["headers"])
+        self.assertNotIn(made["secret"], json.dumps(pushed))
         self.assertEqual(post_hook(n2url, auto["id"], b"{}", made["secret"] + "x", github=True)[0], 401)
 
         rotated = a.rotate_webhook(auto["id"])

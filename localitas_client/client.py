@@ -2039,6 +2039,26 @@ def sign_webhook_github(secret: str, body: bytes) -> str:
     return "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
 
 
+def webhook_payload(run: Optional[dict]) -> Optional[dict]:
+    """The request a run its webhook started carries as its ``event_data``,
+    and its tasks read as ``{{event.body.<field>}}`` and
+    ``{{event.headers.<name>}}``: ``{"body": <the JSON body>, "headers":
+    {...}}``, the headers that say what the delivery is keyed in lower case
+    with - as _ (``x_github_event``, ``x_github_delivery``, ...), never a
+    signature, token or cookie. None for any other run."""
+    if not run or run.get("triggered_by") != "webhook":
+        return None
+    data = run.get("event_data")
+    if isinstance(data, str):
+        try:
+            data = json.loads(data)
+        except ValueError:
+            return None
+    if not isinstance(data, dict) or not isinstance(data.get("headers"), dict):
+        return None
+    return {"body": data.get("body"), "headers": data["headers"]}
+
+
 def _header(headers, name: str) -> str:
     value = headers.get(name)
     if value is None and isinstance(headers, Mapping):

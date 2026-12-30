@@ -3,11 +3,13 @@ in for core's webhook routes, and sign_webhook against the signature core
 checks."""
 import hashlib
 import hmac
+import json
 import time
 import unittest
 
 from localitas_client import (
     GITHUB_SIGNATURE_HEADER, LocalitasClient, WEBHOOK_SIGNATURE_HEADER, sign_webhook, sign_webhook_github,
+    webhook_payload,
 )
 from localitas_client.client import APIError
 from tests.local_core import LocalCore
@@ -63,6 +65,17 @@ class RotateWebhookTest(unittest.TestCase):
         self.assertEqual(self.core.next_call().body, {"expire_previous": False})
         self.a.rotate_webhook("auto_1", expire_previous=True)
         self.assertEqual(self.core.next_call().body, {"expire_previous": True})
+
+
+class WebhookPayloadTest(unittest.TestCase):
+    def test_reads_a_webhook_runs_request_only(self):
+        data = {"body": {"ref": "refs/heads/main"}, "headers": {"x_github_event": "push"}}
+        self.assertEqual(webhook_payload({"triggered_by": "webhook", "event_data": data}), data)
+        self.assertEqual(webhook_payload({"triggered_by": "webhook", "event_data": json.dumps(data)}), data)
+        for other in (None, {}, {"triggered_by": "manual", "event_data": data},
+                      {"triggered_by": "webhook", "event_data": {"city": "Lyon"}},
+                      {"triggered_by": "webhook", "event_data": "not json"}):
+            self.assertIsNone(webhook_payload(other))
 
 
 class SignWebhookTest(unittest.TestCase):

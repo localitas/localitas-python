@@ -4,7 +4,7 @@ from .client import (
     AUTOMATION_RUN_ID_HEADER, IDEMPOTENCY_KEY_HEADER, PHASE_RAFT_READY, PHASE_READY, PHASE_SERVING,
     SHARE_ADMIN, SHARE_READ, SHARE_WRITE,
     GITHUB_SIGNATURE_HEADER, WEBHOOK_SIGNATURE_HEADER, default_token, is_refused, sign_webhook, sign_webhook_github,
-    websocket_url,
+    webhook_payload, websocket_url,
 )
 from .automation import (
     AppCall, AssetTrigger, CreateAutomationRequest, DAGConfig, DAGNode, EventTrigger, HTTPSettings, Param,
@@ -75,6 +75,7 @@ __all__ = [
     "sign_webhook",
     "GITHUB_SIGNATURE_HEADER",
     "sign_webhook_github",
+    "webhook_payload",
     "PHASE_RAFT_READY",
     "PHASE_SERVING",
     "PHASE_READY",
