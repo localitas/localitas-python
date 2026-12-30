@@ -72,7 +72,7 @@ class TestAutomationParams(unittest.TestCase):
         self.assertIn("over maximum 30", str(refused.exception))
         done = n2.automation().wait_for_run(run["id"], timeout=120)
         self.assertEqual(done["status"], "completed")
-        self.assertEqual([json.loads(b) for b in ep.bodies], [{"city": "Lyon", "days": "7", "by": "manual"}])
+        self.assertEqual([json.loads(b) for b in ep.bodies], [{"city": "Lyon", "days": 7, "by": "manual"}])
 
 
 if __name__ == "__main__":

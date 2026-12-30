@@ -20,6 +20,11 @@ class BackfillTest(unittest.TestCase):
             "POST /apps/automation/api/backfills/backfill_1/pause": (200, dict(ONE, state="paused", is_paused=True)),
             "POST /apps/automation/api/backfills/backfill_1/unpause": (200, ONE),
             "POST /apps/automation/api/backfills/backfill_1/cancel": (409, {"error": "the backfill has completed or was cancelled"}),
+            "POST /apps/automation/api/automations/auto_1/backfills/dry_run": (200, {
+                "automation_id": "auto_1", "reprocess": "failed", "reverse": True, "total": 2, "skipped": 1,
+                "slots": [{"logical_time": "2026-12-01T09:00:00Z", "action": "create"},
+                          {"logical_time": "2026-12-01T03:00:00Z", "action": "reprocess", "run_id": "run_3"}]}),
+            "POST /apps/automation/api/automations/auto_2/backfills/dry_run": (400, {"error": "bad backfill: from is after to"}),
         })
         self.addCleanup(self.core.close)
         self.a = LocalitasClient(base_url=self.core.url, token="t").automation()
@@ -44,6 +49,21 @@ class BackfillTest(unittest.TestCase):
         self.assertEqual(self.a.get_backfill("backfill_1")["progress"]["running"], 2)
         self.assertEqual(self.a.pause_backfill("backfill_1")["state"], "paused")
         self.assertEqual(self.a.unpause_backfill("backfill_1")["state"], "running")
+
+    def test_a_dry_run_sends_the_backfills_request_to_its_route(self):
+        plan = self.a.dry_run_backfill("auto_1", "2026-12-01T00:00:00Z", "2026-12-01T09:00:00Z", reprocess="failed",
+                                       reverse=True, conf={"region": "eu"})
+        self.assertEqual((plan["total"], plan["skipped"]), (2, 1))
+        self.assertEqual([s["action"] for s in plan["slots"]], ["create", "reprocess"])
+        call = self.core.next_call()
+        self.assertEqual((call.method, call.path), ("POST", "/apps/automation/api/automations/auto_1/backfills/dry_run"))
+        self.assertEqual(call.body, {"from": "2026-12-01T00:00:00Z", "to": "2026-12-01T09:00:00Z", "reprocess": "failed",
+                                     "reverse": True, "conf": {"region": "eu"}})
+
+    def test_a_refused_dry_run_raises_cores_answer(self):
+        with self.assertRaises(APIError) as cm:
+            self.a.dry_run_backfill("auto_2", "2026-12-01T09:00:00Z", "2026-12-01T00:00:00Z")
+        self.assertEqual(cm.exception.status_code, 400)
 
     def test_a_refused_cancel_raises_cores_answer(self):
         with self.assertRaises(APIError) as cm:
