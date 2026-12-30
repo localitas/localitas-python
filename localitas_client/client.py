@@ -688,8 +688,9 @@ class LocalitasClient:
         })
         return result.get("permission", "")
 
-    # The *_as_user methods let an app backend, holding an admin-scoped system
-    # token, act for the user making the request.
+    # The *_as_user methods let an app backend, holding the node's system
+    # token, act for the user making the request. Core admits them from that
+    # token alone: a person's token, an admin's too, is refused with 403.
 
     def set_resource_owner_as_user(self, user_id: str, app: str, resource_type: str, resource_id: str) -> None:
         self._do("POST", f"/api/permissions/users/{_esc(user_id)}/set-owner", {
