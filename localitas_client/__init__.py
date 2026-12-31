@@ -1,6 +1,6 @@
 from .client import (
     LocalitasClient, APIError, ConfigError, InvalidCacheKeyError, NotTextError, TransportError, AppRef, Announcement,
-    PubSubWS,
+    PubSubWS, CLOSE_SIGNED_OUT,
     AUTOMATION_RUN_ID_HEADER, IDEMPOTENCY_KEY_HEADER, PHASE_RAFT_READY, PHASE_READY, PHASE_SERVING,
     SHARE_ADMIN, SHARE_READ, SHARE_WRITE,
     GITHUB_SIGNATURE_HEADER, WEBHOOK_SIGNATURE_HEADER, default_token, is_refused, sign_webhook, sign_webhook_github,
@@ -66,6 +66,7 @@ __all__ = [
     "ConfigError",
     "AppRef",
     "PubSubWS",
+    "CLOSE_SIGNED_OUT",
     "websocket_url",
     "Announcement",
     "default_token",
