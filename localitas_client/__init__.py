@@ -1,5 +1,5 @@
 from .client import (
-    LocalitasClient, APIError, ConfigError, InvalidCacheKeyError, NotTextError, TransportError, AppRef, Announcement,
+    LocalitasClient, APIError, AppFiles, ConfigError, NoAppIDError, InvalidCacheKeyError, NotTextError, TransportError, AppRef, Announcement,
     PubSubWS, CLOSE_SIGNED_OUT,
     AUTOMATION_RUN_ID_HEADER, IDEMPOTENCY_KEY_HEADER, PHASE_RAFT_READY, PHASE_READY, PHASE_SERVING,
     SHARE_ADMIN, SHARE_READ, SHARE_WRITE,
@@ -59,6 +59,8 @@ __all__ = [
     "run_automation_node",
     "LocalitasClient",
     "APIError",
+    "AppFiles",
+    "NoAppIDError",
     "InvalidCacheKeyError",
     "NotTextError",
     "TransportError",

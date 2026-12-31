@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any, Optional
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
 
-from .scope import parse_bearer_token, token_from_auth_header
+from .scope import APP_ID_VAR, parse_bearer_token, token_from_auth_header
 
 if TYPE_CHECKING:
     from .automation import CreateAutomationRequest
@@ -1056,6 +1056,11 @@ class LocalitasClient:
         default; returns their use under it (admin)."""
         return self._do("PUT", f"/apps/filesystem/api/users/{_esc(user_id)}/quota", {"quota_bytes": quota_bytes})
 
+    def app_files(self) -> "AppFiles":
+        """This app's own area of the managed files (AppFiles), named by the
+        ID core gave the app (LOCALITAS_APP_ID)."""
+        return AppFiles(self)
+
     # ── Metrics (TSDB) ─────────────────────────────────────────
 
     def ingest_metrics(self, metrics: list[dict]) -> int:
@@ -1404,6 +1409,87 @@ class AppRef:
 
 def _esc(s: str) -> str:
     return urllib.parse.quote(str(s), safe="")
+
+
+class NoAppIDError(ConfigError):
+    """The app knows no ID of its own (LOCALITAS_APP_ID): it has no area of
+    its own files."""
+
+
+class AppFiles:
+    """This app's own area of the cluster's managed files: the tree core keeps
+    for the app under its ID (owner app:<its ID>), replicated as every
+    managed file is. The app reaches it with its own token and no role, as it
+    reaches its own databases and caches; no person, admin or other app
+    does. When the app is uninstalled its files go to the area's trash. Hold
+    a file by its ID: its path only shows where it is."""
+
+    def __init__(self, client: "LocalitasClient"):
+        self._client = client
+        app_id = os.environ.get(APP_ID_VAR, "")
+        self._owner = f"app:{app_id}" if app_id else ""
+
+    def _path(self, rest: str, query: Optional[dict] = None) -> str:
+        if not self._owner:
+            raise NoAppIDError(f"{APP_ID_VAR} is not set: core sets it for every app it starts; "
+                               "an app's own files are kept under its ID")
+        q = dict(query or {}, owner_id=self._owner)
+        return "/apps/filesystem/api/nodes" + rest + "?" + urllib.parse.urlencode(q)
+
+    def _bytes(self, method: str, path: str, data: Optional[bytes], headers: dict,
+               timeout: float) -> tuple[int, dict, bytes]:
+        url = self._client._url(path)
+        req = Request(url, data=data, method=method)
+        bearer = self._client._bearer()
+        if bearer:
+            req.add_header("Authorization", f"Bearer {bearer}")
+        for k, v in headers.items():
+            req.add_header(k, v)
+        try:
+            with urlopen(req, timeout=timeout) as resp:
+                return resp.status, dict(resp.headers), resp.read()
+        except HTTPError as e:
+            raise APIError(method, path, e.code, e.read().decode(errors="replace"),
+                           _retry_after(e.headers.get("Retry-After") if e.headers else None)) from None
+        except (OSError, HTTPException) as e:
+            raise _transport_error(method, url, e) from e
+
+    def create(self, folder: str, name: str, data: bytes, timeout: float = 300) -> dict:
+        """Store data as a new file named name in the area's folder folder, a
+        path made as needed ("" for the area's top), under a free variant of
+        the name where it is taken ("name (2).ext"); returns its node."""
+        query = {"name": name, "conflict": "rename"}
+        if folder:
+            query["folder"] = folder
+        path = self._path("", query)
+        _, _, body = self._bytes("POST", path, bytes(data), {"Content-Type": "application/octet-stream"}, timeout)
+        node = _json_loads(body.decode())
+        if not node.get("id"):
+            raise ValueError(f"core stored {name} but named no file ID")
+        return node
+
+    def stat(self, file_id: str) -> dict:
+        """The area's file or folder file_id."""
+        return self._client._do("GET", self._path(f"/{_esc(file_id)}"))
+
+    def remove(self, file_id: str) -> None:
+        """Move the area's file or folder file_id to the area's trash."""
+        self._client._do("DELETE", self._path(f"/{_esc(file_id)}"))
+
+    def read_range(self, file_id: str, offset: int, length: int, timeout: float = 60) -> bytes:
+        """The length bytes of the area's file file_id from offset, read from
+        whichever node holds them. Core's answer must be those bytes (206
+        from offset): the whole file, or bytes from elsewhere, raises
+        ValueError, never bytes at the wrong place."""
+        if offset < 0 or length <= 0:
+            raise ValueError(f"a range of {length} bytes from {offset} is no range")
+        path = self._path(f"/{_esc(file_id)}/content")
+        status, headers, body = self._bytes("GET", path, None, {"Range": f"bytes={offset}-{offset + length - 1}"}, timeout)
+        got = re.fullmatch(r"bytes (\d+)-\d+/(\d+|\*)", headers.get("Content-Range", ""))
+        if status != 206 or not got or int(got.group(1)) != offset:
+            raise ValueError(f"asked core for bytes {offset}-{offset + length - 1} of {file_id}, "
+                             f"it answered {status} {headers.get('Content-Range', '')!r}")
+        return body[:length]
 
 
 def _variables_path(cluster: bool) -> str:
