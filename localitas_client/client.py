@@ -29,6 +29,11 @@ if TYPE_CHECKING:
 # ID a handler publishes its async result back to (see AutomationClient.run_async).
 AUTOMATION_RUN_ID_HEADER = "Localitas-Automation-Run-ID"
 
+# The close code of a socket core closed because the session or token it was
+# opened with has ended (signed out, revoked, its person disabled): sign in
+# again rather than connect again.
+CLOSE_SIGNED_OUT = 4401
+
 # How close to its expiry a client refreshes the identity token it acts with.
 _REFRESH_BEFORE_SECONDS = 60
 
@@ -2746,7 +2751,10 @@ class PubSubWS:
     def on(self, event: str, callback):
         """Register an event listener.
 
-        Events: connected, disconnected, error, reconnecting
+        Events: connected, disconnected, error, reconnecting, and signed_out
+        (with ``code`` and ``reason``) when core closes the socket because
+        the session or token it was opened with has ended
+        (``CLOSE_SIGNED_OUT``): the client does not connect again.
         """
         with self._lock:
             self._listeners.setdefault(event, []).append(callback)
@@ -2796,6 +2804,11 @@ class PubSubWS:
                                   "channel": msg["channel"]})
 
     def _on_close(self, ws, close_status_code=None, close_msg=None):
+        if close_status_code == CLOSE_SIGNED_OUT:
+            # The session or token it was opened with has ended: connecting
+            # again would be refused for as long as it tried.
+            self._intentional_close = True
+            self._emit("signed_out", {"code": close_status_code, "reason": close_msg or ""})
         self._emit("disconnected")
         if not self._intentional_close:
             self._reconnect()

@@ -12,7 +12,7 @@ import struct
 import threading
 import unittest
 
-from localitas_client.client import PubSubWS
+from localitas_client.client import CLOSE_SIGNED_OUT, PubSubWS
 
 _GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -138,6 +138,64 @@ class TestPubSubWSBatchSize(PubSubWSTestCase):
         self.assertEqual(self.next_action("watch", "news"),
                          {"action": "watch", "channel": "news", "from_latest": True, "count": 7})
         self.assertEqual(latest.get(timeout=5), {"seq": 6, "value": "next", "channel": "news"})
+
+
+class _SignedOutHandler(socketserver.BaseRequestHandler):
+    """Core's cache socket of a session or token that has ended: it greets,
+    then closes with 4401 (signed out), as core does when the sign-in it was
+    opened with ends."""
+
+    headers: "queue.Queue[dict]"
+
+    def handle(self):
+        sock = self.request
+        raw = b""
+        while b"\r\n\r\n" not in raw:
+            raw += sock.recv(4096)
+        lines = raw.decode().split("\r\n")
+        headers = {k.strip().lower(): v.strip() for k, _, v in (l.partition(":") for l in lines[1:] if l)}
+        self.headers.put(headers)
+        accept = base64.b64encode(hashlib.sha1((headers["sec-websocket-key"] + _GUID).encode()).digest()).decode()
+        sock.sendall(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                      f"Sec-WebSocket-Accept: {accept}\r\n\r\n").encode())
+        _send_json(sock, {"type": "connected", "data": {"cache": "test"}})
+        reason = b"signed out"
+        sock.sendall(bytes([0x88, 2 + len(reason)]) + struct.pack(">H", 4401) + reason)
+        while True:
+            try:
+                opcode, _ = _read_frame(sock)
+            except (ConnectionError, OSError):
+                return
+            if opcode == 8:
+                return
+
+
+class TestPubSubWSSignedOut(unittest.TestCase):
+    """A socket closed with 4401 was opened with a session or token that has
+    ended: the client tells its listeners and does not connect again, which
+    would be refused for as long as it tried."""
+
+    def test_a_socket_closed_signed_out_is_not_reconnected(self):
+        _SignedOutHandler.headers = queue.Queue()
+        server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _SignedOutHandler)
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        signed_out, reconnecting = queue.Queue(), queue.Queue()
+        ws = PubSubWS(f"ws://127.0.0.1:{server.server_address[1]}/apps/cache/ws/test", token="t",
+                      reconnect_interval=0.05, max_reconnect_interval=0.1)
+        self.addCleanup(ws.close)
+        ws.on("signed_out", signed_out.put)
+        ws.on("reconnecting", reconnecting.put)
+
+        _SignedOutHandler.headers.get(timeout=5)
+        self.assertEqual(signed_out.get(timeout=5), {"code": CLOSE_SIGNED_OUT, "reason": "signed out"})
+        # A reconnect would come within the interval; ten of them pass.
+        with self.assertRaises(queue.Empty):
+            reconnecting.get(timeout=1)
+        self.assertTrue(_SignedOutHandler.headers.empty(), "the client connected again after it was signed out")
 
 
 if __name__ == "__main__":
