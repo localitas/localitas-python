@@ -7,6 +7,7 @@ import time
 import unittest
 from datetime import datetime, timedelta, timezone
 
+from localitas_client.client import APIError
 from tests.test_automation_controls_integration import HeldEndpoint, await_sem, node
 
 
@@ -62,6 +63,38 @@ class TestAutomationBackfill(unittest.TestCase):
         held.release.set()
         ends = [self.n2.automation().wait_for_run(r["id"], timeout=120)["status"] for r in self.backfill_runs(cancelled["id"])]
         self.assertEqual(sorted(ends), ["completed", "failed", "failed", "failed"])
+
+    def test_a_conf_is_checked_and_every_run_stores_it(self):
+        ran = HeldEndpoint()
+        self.addCleanup(ran.close)
+        ran.release.set()
+        name = f"py_backfill_conf_{int(time.time() * 1000000)}"
+        auto = self.n1._do("POST", "/apps/automation/api/automations", {
+            "name": name, "description": "python sdk backfill conf test", "trigger_type": "periodic",
+            "trigger_config": {"periodic": {"schedule": "0 * * * *", "timezone": "UTC"}}, "is_enabled": True,
+            "dag_config": {"dag_id": name, "name": name, "description": "",
+                           "params": {"city": {"type": "string", "default": "Paris"}, "days": {"type": "integer", "default": 7, "maximum": 30}},
+                           "nodes": [
+                               {"node_id": "work", "node_type": "http-api", "execution_strategy": "any_node",
+                                "metadata": {"url": ran.url + "/work", "method": "POST", "max_retries": 0, "timeout_ms": 600000,
+                                             "body": {"city": "{{params.city}}", "days": "{{params.days}}"}}},
+                           ]},
+        })
+        self.addCleanup(self.n1._do, "DELETE", f"/apps/automation/api/automations/{auto['id']}")
+        with self.assertRaises(APIError) as refused:
+            self.n2.automation().create_backfill(auto["id"], hour_ago(2), hour_ago(1), conf={"days": 99})
+        self.assertEqual(refused.exception.status_code, 400)
+        self.assertIn("days", refused.exception.body)
+        self.assertEqual(self.n1.automation().list_backfills(auto["id"]), [])
+
+        b = self.n1.automation().create_backfill(auto["id"], hour_ago(2), hour_ago(1), conf={"city": "Lyon"})
+        self.assertEqual(b["conf"], {"city": "Lyon"})
+        runs = self.backfill_runs(auto["id"])
+        self.assertEqual(len(runs), 2)
+        for r in runs:
+            done = self.n2.automation().wait_for_run(r["id"], timeout=120)
+            self.assertEqual((done["status"], done["event_data"]), ("completed", {"city": "Lyon", "days": 7}))
+        self.assertEqual(self.n2.automation().get_backfill(b["id"])["conf"], {"city": "Lyon"})
 
 
 if __name__ == "__main__":

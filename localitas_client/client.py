@@ -50,6 +50,9 @@ _READY_POLL_TIMEOUT = 25
 # How long core holds one wait for a run before answering that it has not
 # finished, under the same write timeout.
 _RUN_WAIT_HOLD = 25
+# How long core holds one wait for a setting before answering that its node
+# does not run the value yet, under core's 30 s write timeout.
+_SETTING_WAIT_HOLD = 25
 _REDIAL_FIRST = 0.1
 _REDIAL_MAX = 5.0
 # How long to wait before asking a ready node again that answered 503
@@ -819,10 +822,76 @@ class LocalitasClient:
         refused (400) and nothing changes."""
         return self._do("PUT", f"/api/cluster/settings/{_esc(key)}", {"value": value})
 
+    def await_cluster_setting(self, key: str, running: Any, timeout: float = 60) -> dict:
+        """Return key once the node answering runs it with running, the
+        key's type as JSON, without polling: core's long poll answers as soon
+        as the node applies a change that makes it run the value, or after
+        core's hold that it does not, when it asks again. A set is answered
+        once the cluster committed it; each node runs it once it applied it.
+        The value is compared as the node runs it: "1h" is the "1h0m0s" it
+        reports. An undeclared key (404) or a value the key refuses (400)
+        raises core's APIError; a core that cannot answer yet is waited for
+        as wait_for_run waits; the wait raises TimeoutError after timeout
+        seconds."""
+        deadline = time.monotonic() + timeout
+        want = json.dumps(running, default=_json_default)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"Timeout waiting for the node to run {key} {want}")
+            hold = min(_SETTING_WAIT_HOLD, remaining)
+            query = urllib.parse.urlencode({"running": want, "timeout": f"{hold:.3f}s"})
+            try:
+                answer = self._do("GET", f"/api/cluster/settings/{_esc(key)}?{query}", timeout=hold + 30)
+            except (APIError, OSError) as e:
+                if not _not_ready(e):
+                    raise
+                stop = threading.Event()
+                timer = threading.Timer(remaining, stop.set)
+                timer.start()
+                try:
+                    if not self._wait_to_ask_again(e, stop):
+                        raise TimeoutError(f"Timeout waiting for the node to run {key} {want}") from None
+                finally:
+                    timer.cancel()
+                continue
+            if "reached" not in answer:
+                raise RuntimeError(f"core answered no reached for {key}: it does not wait for settings")
+            if answer["reached"]:
+                return answer
+
     def reset_cluster_setting(self, key: str) -> dict:
         """Remove key's setting: every node runs it from its own file
         again. Admins only."""
         return self._do("DELETE", f"/api/cluster/settings/{_esc(key)}")
+
+    # The cluster's backup keys (admin): the key slots every S3 backup
+    # drive's bucket holds, each the backup master key wrapped by a key a
+    # person keeps. A slot is {"id", "kind" ("recovery" or "passphrase"),
+    # "created_at", "created_by"}; a repository written is {"drive_id",
+    # "name", "location", "error"}, "error" empty when it was written.
+
+    def backup_keys(self) -> dict:
+        """{"slots": [...], "kit_issued": bool}: nothing that opens a slot."""
+        return self._do("GET", "/api/cluster/backup/keys")
+
+    def issue_backup_kit(self, replaces: str = "") -> dict:
+        """Issue the emergency kit: {"kit": {"recovery_key",
+        "repository_id", "slot"}, "repositories": [...]}. The recovery key
+        is in this answer alone: core keeps no copy. A later kit names the
+        recovery slot it replaces; one that names none is refused (409)."""
+        body = {"replaces": replaces} if replaces else None
+        return self._do("POST", "/api/cluster/backup/kit", body)
+
+    def add_backup_passphrase(self, passphrase: str) -> dict:
+        """Add a passphrase slot (at least 12 characters): {"slot",
+        "repositories"}."""
+        return self._do("POST", "/api/cluster/backup/keys", {"passphrase": passphrase})
+
+    def remove_backup_key(self, slot_id: str) -> dict:
+        """Remove a key slot from the cluster and every repository:
+        {"repositories"}. The last slot is refused (409)."""
+        return self._do("DELETE", f"/api/cluster/backup/keys/{_esc(slot_id)}")
 
     def supervision(self) -> list[dict]:
         """Whether each node's app instances take requests: one entry per
@@ -2426,10 +2495,12 @@ class AutomationClient:
         ``max_active_runs`` bounds how many of its runs run at once, beside
         the automation's own (None: core's default, 10; 0: no bound of its
         own); ``reverse`` runs the newest slot first; ``conf`` is some of the
-        automation's params, checked against them, every run of the backfill
-        takes. Returns the backfill with its ``progress``; a range that is
-        not one raises core's 400, a second backfill while one is open its
-        409."""
+        automation's params, checked against them (core's 400 naming what
+        is wrong), stored on every run the backfill makes and on each run it
+        reprocesses; with none, new runs take the defaults and reprocessed
+        ones keep theirs. Returns the backfill with its ``progress``; a range
+        that is not one raises core's 400, a second backfill while one is
+        open its 409."""
         body: dict = {"from": from_, "to": to, "reverse": reverse}
         if reprocess:
             body["reprocess"] = reprocess
