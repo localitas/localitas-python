@@ -1,6 +1,7 @@
-"""A process core did not start (an app launchd runs, a tool) finds core
-through the core.env core writes in its home, as the Go and Node SDKs do;
-the environment core gives an app it starts wins over the file."""
+"""A process finds core through its environment alone: core sets CORE_URL
+and LOCALITAS_API_TOKEN for every app it starts, and `localitas run` for any
+other process. No file of the node's home is read, as in the Go and Node
+SDKs."""
 
 import os
 import tempfile
@@ -12,54 +13,39 @@ from tests.local_core import LocalCore
 from tests.test_default_client import env
 
 
-def write_home(home: str, body: str) -> None:
-    Path(home).mkdir(parents=True, exist_ok=True)
-    path = Path(home) / "core.env"
-    path.write_text(body)
-    path.chmod(0o600)
-
-
-class TestNativeRun(unittest.TestCase):
+class TestEnvironmentOnly(unittest.TestCase):
     def setUp(self):
         self.core = LocalCore({"GET /apps/data/api/databases": (200, [{"id": "db1"}])})
         self.addCleanup(self.core.close)
         self.home = tempfile.mkdtemp()
 
-    def test_default_reaches_the_core_of_its_home(self):
-        write_home(self.home, f"# written by localitas-core\nCORE_URL={self.core.url}\nLOCALITAS_API_TOKEN=lt_node\n")
-        with env(CORE_URL=None, LOCALITAS_API_TOKEN=None, LOCALITAS_HOME=self.home):
+    def test_default_reaches_the_core_its_environment_names(self):
+        with env(CORE_URL=self.core.url, LOCALITAS_API_TOKEN="lt_container"):
             client = LocalitasClient.default()
-            self.assertEqual(default_token(), "lt_node")
+            self.assertEqual(default_token(), "lt_container")
         self.assertEqual(client.list_databases(), [{"id": "db1"}])
-        self.assertEqual(self.core.next_call().headers["authorization"], "Bearer lt_node")
-
-    def test_home_defaults_to_dot_localitas(self):
-        user = tempfile.mkdtemp()
-        write_home(os.path.join(user, ".localitas"), f"CORE_URL={self.core.url}\nLOCALITAS_API_TOKEN=lt_node\n")
-        with env(CORE_URL=None, LOCALITAS_API_TOKEN=None, LOCALITAS_HOME=None, HOME=user):
-            client = LocalitasClient.default()
-        self.assertEqual(client.base_url, self.core.url)
-
-    def test_environment_wins_over_the_home(self):
-        write_home(self.home, "CORE_URL=http://core.invalid:1\nLOCALITAS_API_TOKEN=lt_node\n")
-        with env(CORE_URL=self.core.url, LOCALITAS_API_TOKEN="lt_container", LOCALITAS_HOME=self.home):
-            client = LocalitasClient.default()
-        client.list_databases()
         self.assertEqual(self.core.next_call().headers["authorization"], "Bearer lt_container")
 
-    def test_nothing_configured_names_variable_and_file(self):
-        with env(CORE_URL=None, LOCALITAS_API_TOKEN=None, LOCALITAS_HOME=self.home):
+    def test_no_file_of_the_home_is_read(self):
+        (Path(self.home) / "core.env").write_text(f"CORE_URL={self.core.url}\nLOCALITAS_API_TOKEN=lt_node\n")
+        (Path(self.home) / "config.yaml").write_text("core:\n  auth:\n    api_token: lt_node\n")
+        with env(CORE_URL=None, LOCALITAS_API_TOKEN=None, LOCALITAS_HOME=self.home, HOME=self.home):
             with self.assertRaises(ConfigError) as caught:
                 LocalitasClient.default()
+            self.assertEqual(default_token(), "")
             with self.assertRaisesRegex(ConfigError, "CORE_URL is not set"):
                 dbapi.connect("db1", token="lt_x")
-        self.assertIn("CORE_URL", str(caught.exception))
-        self.assertIn(os.path.join(self.home, "core.env"), str(caught.exception))
+        for want in ("CORE_URL", "localitas run"):
+            self.assertIn(want, str(caught.exception))
 
-    def test_bad_url_in_the_home_names_the_file(self):
-        write_home(self.home, "CORE_URL=localhost:1\nLOCALITAS_API_TOKEN=lt_node\n")
-        with env(CORE_URL=None, LOCALITAS_API_TOKEN=None, LOCALITAS_HOME=self.home):
-            with self.assertRaisesRegex(ConfigError, "core.env"):
+    def test_a_url_without_a_token_names_the_variable(self):
+        with env(CORE_URL=self.core.url, LOCALITAS_API_TOKEN=None):
+            with self.assertRaisesRegex(ConfigError, "LOCALITAS_API_TOKEN is not set.*localitas run"):
+                LocalitasClient.default()
+
+    def test_a_bad_url_is_refused_naming_it(self):
+        with env(CORE_URL="localhost:1", LOCALITAS_API_TOKEN="lt_node"):
+            with self.assertRaisesRegex(ConfigError, "'localhost:1' \\(from the environment\\)"):
                 LocalitasClient.default()
 
 
