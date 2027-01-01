@@ -50,6 +50,9 @@ _READY_POLL_TIMEOUT = 25
 # How long core holds one wait for a run before answering that it has not
 # finished, under the same write timeout.
 _RUN_WAIT_HOLD = 25
+# How long core holds one wait for a setting before answering that its node
+# does not run the value yet, under core's 30 s write timeout.
+_SETTING_WAIT_HOLD = 25
 _REDIAL_FIRST = 0.1
 _REDIAL_MAX = 5.0
 # How long to wait before asking a ready node again that answered 503
@@ -851,6 +854,44 @@ class LocalitasClient:
         with. Admins only; an undeclared key or a value its type refuses is
         refused (400) and nothing changes."""
         return self._do("PUT", f"/api/cluster/settings/{_esc(key)}", {"value": value})
+
+    def await_cluster_setting(self, key: str, running: Any, timeout: float = 60) -> dict:
+        """Return key once the node answering runs it with running, the
+        key's type as JSON, without polling: core's long poll answers as soon
+        as the node applies a change that makes it run the value, or after
+        core's hold that it does not, when it asks again. A set is answered
+        once the cluster committed it; each node runs it once it applied it.
+        The value is compared as the node runs it: "1h" is the "1h0m0s" it
+        reports. An undeclared key (404) or a value the key refuses (400)
+        raises core's APIError; a core that cannot answer yet is waited for
+        as wait_for_run waits; the wait raises TimeoutError after timeout
+        seconds."""
+        deadline = time.monotonic() + timeout
+        want = json.dumps(running, default=_json_default)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"Timeout waiting for the node to run {key} {want}")
+            hold = min(_SETTING_WAIT_HOLD, remaining)
+            query = urllib.parse.urlencode({"running": want, "timeout": f"{hold:.3f}s"})
+            try:
+                answer = self._do("GET", f"/api/cluster/settings/{_esc(key)}?{query}", timeout=hold + 30)
+            except (APIError, OSError) as e:
+                if not _not_ready(e):
+                    raise
+                stop = threading.Event()
+                timer = threading.Timer(remaining, stop.set)
+                timer.start()
+                try:
+                    if not self._wait_to_ask_again(e, stop):
+                        raise TimeoutError(f"Timeout waiting for the node to run {key} {want}") from None
+                finally:
+                    timer.cancel()
+                continue
+            if "reached" not in answer:
+                raise RuntimeError(f"core answered no reached for {key}: it does not wait for settings")
+            if answer["reached"]:
+                return answer
 
     def reset_cluster_setting(self, key: str) -> dict:
         """Remove key's setting: every node runs it from its own file
