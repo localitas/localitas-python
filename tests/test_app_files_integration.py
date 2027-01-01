@@ -13,7 +13,7 @@ NODE1_URL = os.environ["INTEG_NODE1_URL"]
 NODE2_URL = os.environ["INTEG_NODE2_URL"]
 # The integration nodes' own token (core.auth.api_token in core's
 # config-integration.yaml): core's own calls, which name the app whose area
-# they act in, as an app run on the node with core.env does.
+# they act in, as an app run on the node with localitas run does.
 SYSTEM_TOKEN = "lt_integsys_529a41042a5a57a7e0c8f39734077565a4c58aa9943766210ebbc20cc11fe8a6"
 
 
