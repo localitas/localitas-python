@@ -2500,10 +2500,12 @@ class AutomationClient:
         ``max_active_runs`` bounds how many of its runs run at once, beside
         the automation's own (None: core's default, 10; 0: no bound of its
         own); ``reverse`` runs the newest slot first; ``conf`` is some of the
-        automation's params, checked against them, every run of the backfill
-        takes. Returns the backfill with its ``progress``; a range that is
-        not one raises core's 400, a second backfill while one is open its
-        409."""
+        automation's params, checked against them (core's 400 naming what
+        is wrong), stored on every run the backfill makes and on each run it
+        reprocesses; with none, new runs take the defaults and reprocessed
+        ones keep theirs. Returns the backfill with its ``progress``; a range
+        that is not one raises core's 400, a second backfill while one is
+        open its 409."""
         body: dict = {"from": from_, "to": to, "reverse": reverse}
         if reprocess:
             body["reprocess"] = reprocess
