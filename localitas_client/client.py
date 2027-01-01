@@ -334,6 +334,7 @@ class LocalitasClient:
     def __init__(self, base_url: str, token: str = ""):
         self.base_url = base_url.rstrip("/")
         self.token = token
+        self.idempotency_key = ""
 
     @classmethod
     def default(cls) -> "LocalitasClient":
@@ -353,6 +354,30 @@ class LocalitasClient:
 
     def with_token(self, token: str) -> "LocalitasClient":
         return LocalitasClient(self.base_url, token)
+
+    def with_idempotency_key(self, key: str) -> "LocalitasClient":
+        """This client with its writes (every call but GET and HEAD) sent
+        with key as their Idempotency-Key: core applies each at most once,
+        answering the same write sent again with its first answer
+        (Idempotent-Replayed: true), 409 while the first still runs and 422
+        for the key with another write; a key is kept for
+        core.idempotency.ttl (24h). Use one key per write, and the same key
+        for every attempt of it::
+
+            keyed = client.with_idempotency_key(str(uuid.uuid4()))
+            keyed.sql_exec(db, "INSERT INTO orders (id) VALUES (?)", 42)
+            # on a failure that may have applied, send it again through keyed
+
+        Uploads (tus) resume by offset and carry none."""
+        keyed = LocalitasClient(self.base_url, self.token)
+        keyed.idempotency_key = key
+        return keyed
+
+    def _keyed(self, req: Request) -> None:
+        """Sets this client's Idempotency-Key on req when req writes and
+        names none."""
+        if self.idempotency_key and req.get_method() not in ("GET", "HEAD") and not req.has_header("Idempotency-key"):
+            req.add_header("Idempotency-Key", self.idempotency_key)
 
     def for_job(self, source) -> "LocalitasClient":
         """This client acting with the token core sent with a call (a request,
@@ -481,6 +506,7 @@ class LocalitasClient:
         req.add_header("Content-Type", "application/vnd.sqlite3")
         if size is not None:
             req.add_header("Content-Length", str(size))
+        self._keyed(req)
         try:
             with urlopen(req, timeout=timeout) as resp:
                 return _json_loads(resp.read().decode())
@@ -1093,6 +1119,7 @@ class LocalitasClient:
         if bearer:
             req.add_header("Authorization", f"Bearer {bearer}")
         req.add_header("Content-Type", "text/plain")
+        self._keyed(req)
         try:
             with urlopen(req, timeout=30) as resp:
                 resp_body = resp.read().decode()
@@ -1190,6 +1217,7 @@ class LocalitasClient:
             req.add_header("Content-Type", "application/json")
         for name, value in (headers or {}).items():
             req.add_header(name, value)
+        self._keyed(req)
 
         try:
             with urlopen(req, timeout=timeout) as resp:
@@ -1214,6 +1242,7 @@ class LocalitasClient:
             req.add_header("Authorization", f"Bearer {bearer}")
         if content_type:
             req.add_header("Content-Type", content_type)
+        self._keyed(req)
         try:
             with urlopen(req, timeout=timeout) as resp:
                 return resp.read().decode()
@@ -1445,6 +1474,7 @@ class AppFiles:
             req.add_header("Authorization", f"Bearer {bearer}")
         for k, v in headers.items():
             req.add_header(k, v)
+        self._client._keyed(req)
         try:
             with urlopen(req, timeout=timeout) as resp:
                 return resp.status, dict(resp.headers), resp.read()
