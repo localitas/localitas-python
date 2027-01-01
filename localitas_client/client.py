@@ -898,6 +898,34 @@ class LocalitasClient:
         again. Admins only."""
         return self._do("DELETE", f"/api/cluster/settings/{_esc(key)}")
 
+    # The cluster's backup keys (admin): the key slots every S3 backup
+    # drive's bucket holds, each the backup master key wrapped by a key a
+    # person keeps. A slot is {"id", "kind" ("recovery" or "passphrase"),
+    # "created_at", "created_by"}; a repository written is {"drive_id",
+    # "name", "location", "error"}, "error" empty when it was written.
+
+    def backup_keys(self) -> dict:
+        """{"slots": [...], "kit_issued": bool}: nothing that opens a slot."""
+        return self._do("GET", "/api/cluster/backup/keys")
+
+    def issue_backup_kit(self, replaces: str = "") -> dict:
+        """Issue the emergency kit: {"kit": {"recovery_key",
+        "repository_id", "slot"}, "repositories": [...]}. The recovery key
+        is in this answer alone: core keeps no copy. A later kit names the
+        recovery slot it replaces; one that names none is refused (409)."""
+        body = {"replaces": replaces} if replaces else None
+        return self._do("POST", "/api/cluster/backup/kit", body)
+
+    def add_backup_passphrase(self, passphrase: str) -> dict:
+        """Add a passphrase slot (at least 12 characters): {"slot",
+        "repositories"}."""
+        return self._do("POST", "/api/cluster/backup/keys", {"passphrase": passphrase})
+
+    def remove_backup_key(self, slot_id: str) -> dict:
+        """Remove a key slot from the cluster and every repository:
+        {"repositories"}. The last slot is refused (409)."""
+        return self._do("DELETE", f"/api/cluster/backup/keys/{_esc(slot_id)}")
+
     def supervision(self) -> list[dict]:
         """Whether each node's app instances take requests: one entry per
         node, {"node_id", "version", "instances", "error"}, each instance
